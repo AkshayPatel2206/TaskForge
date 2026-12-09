@@ -1,61 +1,55 @@
-import express from "express";
+
 import dotenv from "dotenv";
-import { randomUUID } from "node:crypto";
-import authRoutes from "./routes/auth.routes.js";
-import jobRoutes from "./routes/job.routes.js";
-import logger from "./lib/logger.js";
-import healthRoutes from "./routes/health.routes.js";
-import errorMiddleware from "./middleware/error.middleware.js";
-import { apiLimiter, authLimiter } from "./middleware/rate-limit.middleware.js";
-import helmet from "helmet";
 dotenv.config();
 
-const app = express();
-app.set("query parser", "simple");
+import app from "./app.js";
+import logger from "./lib/logger.js";
+import { closeHealthRedis } from "./routes/health.routes.js";
+import prisma from "./lib/prisma.js";
+import { deadLetterQueue, jobQueue } from "./lib/queue.js";
+
 const PORT = process.env.PORT || 4001;
-app.use(helmet());
 
-app.use(express.json({ limit: "1mb" }));
-
-app.use((req,res,next) => {
-    const requestId = randomUUID();
-
-    res.locals.requestId = requestId;
-    res.setHeader("X-Req-Id",requestId);
-
-    next();
-})
-// HTTP request logging middleware
-app.use((req, res, next) => {
-    const startTime = Date.now();
-
-    res.on("finish", () => {
-        const duration = Date.now() - startTime;
-
-        logger.info(
-            {
-                requestId: res.locals.requestId,
-                method: req.method,
-                url: req.originalUrl,
-                statusCode: res.statusCode,
-                duration,
-            },
-            "HTTP request completed"
-        );
-    });
-
-    next();
-});
-app.use("/api", apiLimiter);
-app.use("/api/auth", authLimiter, authRoutes);
-app.use("/api/jobs", jobRoutes);
-app.use("/health", healthRoutes);
-
-app.use(errorMiddleware);
-
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     logger.info(
         { port: PORT },
         "TaskForge API started successfully"
     );
 });
+
+let isShuttingDown = false;
+
+async function gracefulShutdown(signal: string) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    logger.info(`${signal} received. Shutting down TaskForge API...`);
+
+    try {
+        await new Promise<void>((resolve, reject) => {
+            server.close((err) => {
+                if (err) return reject(err);
+                resolve();
+            });
+        });
+
+        await Promise.all([
+            jobQueue.close(),
+            deadLetterQueue.close(),
+            closeHealthRedis(),
+            prisma.$disconnect(),
+        ]);
+
+        logger.info("TaskForge API shut down gracefully.");
+        process.exit(0);
+    } catch (error) {
+        logger.error(
+            { err: error },
+            "Error during TaskForge API graceful shutdown"
+        );
+        process.exit(1);
+    }
+}
+
+process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));

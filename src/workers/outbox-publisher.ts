@@ -6,6 +6,7 @@ import { jobQueue } from "../lib/queue.js";
 import { Redis } from "ioredis";
 
 const POLL_INTERVAL = 5000;
+const MAX_OUTBOX_RETRIES = 5;
 
 // Outbox publisher heartbeat
 const heartbeatRedis = new Redis({
@@ -55,11 +56,41 @@ logger.info("Outbox publisher file is executing...");
 async function recoverStaleEvents() {
     const staleTime = new Date(Date.now() - 60 * 1000);
 
+    const failedStale = await prisma.outboxEvent.updateMany({
+        where: {
+            status: "PROCESSING",
+            claimedAt: {
+                lt: staleTime,
+            },
+            retryCount: {
+                gte: MAX_OUTBOX_RETRIES - 1,
+            },
+        },
+        data: {
+            status: "FAILED",
+            claimedAt: null,
+            retryCount: {
+                increment: 1,
+            },
+            lastError: "Publisher timed out and exceeded max retries.",
+        },
+    });
+
+    if (failedStale.count > 0) {
+        logger.error(
+            { failedCount: failedStale.count },
+            "Marked stale outbox events as FAILED after max retries"
+        );
+    }
+
     const result = await prisma.outboxEvent.updateMany({
         where: {
             status: "PROCESSING",
             claimedAt: {
                 lt: staleTime,
+            },
+            retryCount: {
+                lt: MAX_OUTBOX_RETRIES - 1,
             },
         },
         data: {
@@ -132,12 +163,17 @@ async function publishPendingEvents() {
                 throw new Error("Outbox event does not contain jobId.");
             }
 
+            const queueJobId =
+                event.eventType === "JOB_RETRIED"
+                    ? `${jobId}-retry-${event.id}`
+                    : jobId;
+
             // Add job to Redis / BullMQ
             await jobQueue.add(
                 "process-job",
                 { jobId, correlationId },
                 {
-                    jobId,
+                    jobId: queueJobId,
                     attempts: 3,
                     backoff: {
                         type: "exponential",
@@ -170,18 +206,28 @@ async function publishPendingEvents() {
                     ? error.message
                     : "Unknown publishing error";
 
+            const nextRetryCount = event.retryCount + 1;
+            const exceededMaxRetries = nextRetryCount >= MAX_OUTBOX_RETRIES;
+
             logger.error(
-                { ...logContext, err: error },
-                "Failed to publish outbox event"
+                {
+                    ...logContext,
+                    err: error,
+                    retryCount: nextRetryCount,
+                    maxRetries: MAX_OUTBOX_RETRIES,
+                },
+                exceededMaxRetries
+                    ? "Outbox event exceeded max retries and was marked FAILED"
+                    : "Failed to publish outbox event"
             );
 
-            // Keep event PENDING so it can be retried
+            // Retry until MAX_OUTBOX_RETRIES, then mark FAILED
             await prisma.outboxEvent.update({
                 where: {
                     id: event.id,
                 },
                 data: {
-                    status: "PENDING",
+                    status: exceededMaxRetries ? "FAILED" : "PENDING",
                     claimedAt: null,
                     retryCount: {
                         increment: 1,

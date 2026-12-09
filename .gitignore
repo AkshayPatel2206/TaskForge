@@ -5,6 +5,7 @@ node_modules/
 # Environment secrets
 .env
 .env.*
+.env.test
 
 # Allow an example environment file
 !.env.example

@@ -63,7 +63,11 @@ const worker = new Worker(
         });
 
         if (!job) {
-            throw new Error(`Job ${jobId} not found in PostgreSQL`);
+            logger.warn(
+                logContext,
+                "Skipping job because it was not found in PostgreSQL (likely deleted)"
+            );
+            return;
         }
 
         if (job.status !== "PENDING") {
@@ -187,7 +191,7 @@ const worker = new Worker(
                             attemptsMade: bullJob.attemptsMade + 1,
                         },
                         {
-                            jobId: `${jobId}-dead-letter`,
+                            jobId: `${jobId}-dead-letter-${attemptNumber}`,
                         }
                     );
 

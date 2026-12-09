@@ -45,7 +45,7 @@ async function recoverDeadLetterJobs() {
           attemptsMade: latestAttempt?.attemptNumber ?? 0,
         },
         {
-          jobId: `${job.id}-dead-letter`,
+          jobId: `${job.id}-dead-letter-${latestAttempt?.attemptNumber ?? 0}`,
         },
       );
 

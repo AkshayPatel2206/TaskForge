@@ -2,6 +2,7 @@
 import { Router } from "express";
 import prisma from "../lib/prisma.js";
 import { Redis } from "ioredis";
+import logger from "../lib/logger.js";
 
 const router = Router();
 
@@ -10,6 +11,10 @@ const redis = new Redis({
     port: Number(process.env.REDIS_PORT || 6379),
     maxRetriesPerRequest: 1,
     lazyConnect: true,
+});
+
+redis.on("error", (error) => {
+    logger.error({ err: error }, "Health check Redis error");
 });
 
 // Liveness check
@@ -83,12 +88,17 @@ router.get("/ready", async (_req, res) => {
 });
 
 // Redis connection cleanup
-process.on("SIGINT", async () => {
-    await redis.quit();
-});
+export async function closeHealthRedis() {
+    if (redis.status === "wait" || redis.status === "end") {
+        redis.disconnect();
+        return;
+    }
 
-process.on("SIGTERM", async () => {
-    await redis.quit();
-});
+    try {
+        await redis.quit();
+    } catch {
+        redis.disconnect();
+    }
+}
 
 export default router;

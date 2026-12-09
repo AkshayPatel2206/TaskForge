@@ -14,7 +14,7 @@ function generateToken(userId: string) {
         throw new Error("JWT_SECRET is not defined in environment variables");
     }
 
-    return secretKey;
+    return jwt.sign({ sub: userId }, secretKey, { expiresIn: "1h" });
 }
 router.post("/register", async (req, res, next) => {
 
@@ -61,11 +61,7 @@ router.post("/register", async (req, res, next) => {
             });
             return;
         }
-        console.log(error);
-        res.status(500).json({
-            success: false,
-            message: "An error occurred while registering the user",
-        });
+        return next(error);
     }
 });
 
@@ -89,7 +85,7 @@ router.post("/login", async (req, res, next) => {
             return;
         }
 
-        const token = jwt.sign({ sub: user.id }, generateToken(user.id), { expiresIn: "1h" });
+        const token = generateToken(user.id);
         res.status(200).json({
             success: true,
             message: "Login successful",
@@ -100,15 +96,8 @@ router.post("/login", async (req, res, next) => {
                 name: user.name,
             }
         });
-    }catch (error) {
-    console.error("Login error:", error);
-    res.status(500).json({
-        success: false,
-        message: "An error occurred during login",
-    });
-
-
-
+    } catch (error) {
+        return next(error);
     }
 });
 

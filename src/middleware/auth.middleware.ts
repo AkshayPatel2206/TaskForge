@@ -20,7 +20,7 @@ export async function isAuthenticated(
 ) {
     const authHeader = req.headers.authorization;
 
-    if (!authHeader || !authHeader.startsWith("Bearer")) {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
         res.status(401).json({
             success: false,
             message: "Authentication required",
@@ -28,12 +28,24 @@ export async function isAuthenticated(
         return;
     }
 
-    const token = authHeader.split(" ")[1];
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+        res.status(401).json({
+            success: false,
+            message: "Authentication required",
+        });
+        return;
+    }
+
+    const jwtSecret = process.env.JWT_SECRET;
+    if (!jwtSecret) {
+        return next(new Error("JWT_SECRET is not defined in environment variables"));
+    }
 
     try {
         const decoded = jwt.verify(
             token,
-            process.env.JWT_SECRET!
+            jwtSecret
         ) as JwtPayload;
 
         if (typeof decoded.sub !== "string") {
@@ -77,10 +89,6 @@ export async function isAuthenticated(
       return;
     }
 
-    console.error("Authentication failed:", error);
-    res.status(500).json({
-      success: false,
-      message: "Authentication failed",
-    });
+    return next(error);
     }
 }

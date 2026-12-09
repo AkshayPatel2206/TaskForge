@@ -1,13 +1,15 @@
-import {Queue} from "bullmq";
+import { Queue } from "bullmq";
 import "dotenv/config";
 
-const connection ={
-        host:process.env.REDIS_HOST,
-        port:Number(process.env.REDIS_PORT ),
+const connection = {
+    host: process.env.REDIS_HOST || "localhost",
+    port: Number(process.env.REDIS_PORT) || 6379,
 };
-export const jobQueue = new Queue("taskforge-jobs",{
+
+export const jobQueue = new Queue("taskforge-jobs", {
     connection,
-})
-export const deadLetterQueue = new Queue("askforge-dead-letter",{
+});
+
+export const deadLetterQueue = new Queue("taskforge-dead-letter", {
     connection,
-})
+});

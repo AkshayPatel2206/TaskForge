@@ -1,14 +1,15 @@
 import { jobQueue } from "../lib/queue.js";
 import { Router } from "express";
+import { JobStatus, Prisma } from "@prisma/client";
 import prisma from "../lib/prisma.js";
 import { isAuthenticated } from "../middleware/auth.middleware.js";
 import { createJobSchema } from "../schemas/job.schema.js";
-import AppError from "../lib/app-error.js";
+import logger from "../lib/logger.js";
 const router = Router();
 
 router.use(isAuthenticated);
 
-router.get("/metrics", async (req, res,next) => {
+router.get("/metrics", async (req, res, next) => {
   try {
     const userId = req.user!.id;
 
@@ -86,7 +87,7 @@ router.get("/metrics", async (req, res,next) => {
           completed: queueCounts.completed,
           failed: queueCounts.failed,
           delayed: queueCounts.delayed,
-         // paused: queueCounts.paused,
+          // paused: queueCounts.paused,
         },
       },
     });
@@ -94,7 +95,7 @@ router.get("/metrics", async (req, res,next) => {
     return next(error);
   }
 });
-router.get("/", async (req, res,next) => {
+router.get("/", async (req, res, next) => {
   try {
 
     const page = Number(req.query.page ?? 1);
@@ -136,7 +137,7 @@ router.get("/", async (req, res,next) => {
 
     const where = {
       userId: req.user!.id,
-      ...(typeof status === "string" ? { status: status as "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" } : {})
+      ...(typeof status === "string" ? { status: status as JobStatus } : {})
     }
 
     const [jobs, totalJobs] = await prisma.$transaction([
@@ -165,7 +166,7 @@ router.get("/", async (req, res,next) => {
   }
 });
 
-router.get("/failed", async (req, res,next) => {
+router.get("/failed", async (req, res, next) => {
   try {
     const jobs = await prisma.job.findMany({
       where: {
@@ -192,7 +193,7 @@ router.get("/failed", async (req, res,next) => {
     return next(error);
   }
 });
-router.get("/:id", async (req, res,next) => {
+router.get("/:id", async (req, res, next) => {
   try {
     const job = await prisma.job.findFirst({
       where: {
@@ -275,7 +276,7 @@ router.post("/", async (req, res, next) => {
   }
 });
 
-router.delete("/:id", async (req, res,next) => {
+router.delete("/:id", async (req, res, next) => {
   try {
     const job = await prisma.job.findFirst({
       where: {
@@ -306,27 +307,36 @@ router.delete("/:id", async (req, res,next) => {
         userId: req.user!.id,
         status: "PENDING",
       },
-
     })
 
     if (deleted.count === 0) {
       res.status(409).json({
         success: false,
         message: "Job status changed; try again",
-      })
+      });
       return;
     }
+
+    try {
+      await jobQueue.remove(job.id);
+    } catch (queueError) {
+      logger.warn(
+        { jobId: job.id, err: queueError },
+        "Could not remove deleted job from BullMQ"
+      );
+    }
+
     res.status(200).json({
       success: true,
       message: "Pending job deleted successfully",
-    })
+    });
 
 
   } catch (error) {
     return next(error);
   }
 })
-router.post("/:id/cancel", async (req, res,next) => {
+router.post("/:id/cancel", async (req, res, next) => {
   try {
     const job = await prisma.job.findFirst({
       where: {
@@ -370,6 +380,15 @@ router.post("/:id/cancel", async (req, res,next) => {
       return;
     }
 
+    try {
+      await jobQueue.remove(job.id);
+    } catch (queueError) {
+      logger.warn(
+        { jobId: job.id, err: queueError },
+        "Could not remove cancelled job from BullMQ"
+      );
+    }
+
     res.status(200).json({
       success: true,
       message: "Job cancelled successfully",
@@ -380,7 +399,7 @@ router.post("/:id/cancel", async (req, res,next) => {
 });
 
 
-router.post("/:id/retry", async (req, res,next) => {
+router.post("/:id/retry", async (req, res, next) => {
   try {
     const job = await prisma.job.findFirst({
       where: {
@@ -405,20 +424,40 @@ router.post("/:id/retry", async (req, res,next) => {
       return;
     }
 
-    // Change FAILED to PENDING only if it is still FAILED.
-    const updated = await prisma.job.updateMany({
-      where: {
-        id: job.id,
-        userId: req.user!.id,
-        status: "FAILED",
-      },
-      data: {
-        status: "PENDING",
-        result: {},
-      },
+    // Reset FAILED job to PENDING and emit an outbox event atomically.
+    const retried = await prisma.$transaction(async (tx) => {
+      const updated = await tx.job.updateMany({
+        where: {
+          id: job.id,
+          userId: req.user!.id,
+          status: "FAILED",
+        },
+        data: {
+          status: "PENDING",
+          result: Prisma.DbNull,
+          deadLetteredAt: null,
+          deadLetterError: null,
+        },
+      });
+
+      if (updated.count === 0) {
+        return false;
+      }
+
+      await tx.outboxEvent.create({
+        data: {
+          eventType: "JOB_RETRIED",
+          payload: {
+            jobId: job.id,
+            correlationId: res.locals.requestId,
+          },
+        },
+      });
+
+      return true;
     });
 
-    if (updated.count === 0) {
+    if (!retried) {
       res.status(409).json({
         success: false,
         message: "Job status changed; please try again",
@@ -426,49 +465,16 @@ router.post("/:id/retry", async (req, res,next) => {
       return;
     }
 
-    try {
-      await jobQueue.add(
-        "process-job",
-        { jobId: job.id },
-        {
-          // Use a new queue ID for each manual retry.
-          jobId: `${job.id}-manual-${Date.now()}`,
-          attempts: 3,
-          backoff: {
-            type: "exponential",
-            delay: 1000,
-          },
-        },
-      );
-    } catch (queueError) {
-      console.error("Failed to enqueue retry:", queueError);
-
-      await prisma.job.updateMany({
-        where: {
-          id: job.id,
-          userId: req.user!.id,
-          status: "PENDING",
-        },
-        data: {
-          status: "FAILED",
-        },
-      });
-
-       return next(
-    new AppError("Unable to queue retry. Please try again.", 503)
-  );
-    }
-
     res.status(202).json({
       success: true,
-      message: "Job retry queued successfully",
+      message: "Job retry queued successfully. Awaiting queue publishing.",
       data: {
         jobId: job.id,
         status: "PENDING",
       },
     });
   } catch (error) {
-   return next(error);
+    return next(error);
   }
 });
 
