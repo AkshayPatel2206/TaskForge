@@ -5,7 +5,7 @@ import { Worker } from "bullmq";
 import prisma from "../lib/prisma.js";
 import { deadLetterQueue } from "../lib/queue.js";
 import { Redis } from "ioredis";
-
+import { processTask } from "./task-processor.js";
 
 // Worker heartbeat connection
 const heartbeatRedis = new Redis({
@@ -46,199 +46,207 @@ const heartbeatTimer = setInterval(() => {
 }, HEARTBEAT_INTERVAL);
 
 
-const worker = new Worker(
-    "taskforge-jobs",
-    async (bullJob) => {
-        const { jobId, correlationId } = bullJob.data as {
-            jobId: string;
-            correlationId?: string;
-        };
+function createTaskWorker(
+    taskProcessor: typeof processTask = processTask,
+    queueName: string = "taskforge-jobs"
+) {
+    return new Worker(
+        queueName,
+        async (bullJob) => {
+            const { jobId, correlationId } = bullJob.data as {
+                jobId: string;
+                correlationId?: string;
+            };
 
-        const logContext = { jobId, correlationId };
+            const logContext = { jobId, correlationId };
 
-        logger.info(logContext, "Worker started processing job");
+            logger.info(logContext, "Worker started processing job");
 
-        const job = await prisma.job.findUnique({
-            where: { id: jobId },
-        });
+            const job = await prisma.job.findUnique({
+                where: { id: jobId },
+            });
 
-        if (!job) {
-            logger.warn(
-                logContext,
-                "Skipping job because it was not found in PostgreSQL (likely deleted)"
-            );
-            return;
-        }
+            if (!job) {
+                logger.warn(
+                    logContext,
+                    "Skipping job because it was not found in PostgreSQL (likely deleted)"
+                );
+                return;
+            }
 
-        if (job.status !== "PENDING") {
-            logger.warn(
-                { ...logContext, status: job.status },
-                "Skipping job because it is not pending"
-            );
-            return;
-        }
+            if (job.status !== "PENDING") {
+                logger.warn(
+                    { ...logContext, status: job.status },
+                    "Skipping job because it is not pending"
+                );
+                return;
+            }
 
-        const updated = await prisma.job.updateMany({
-            where: {
-                id: jobId,
-                status: "PENDING",
-            },
-            data: {
-                status: "RUNNING",
-            },
-        });
+            const updated = await prisma.job.updateMany({
+                where: {
+                    id: jobId,
+                    status: "PENDING",
+                },
+                data: {
+                    status: "RUNNING",
+                },
+            });
 
-        if (updated.count === 0) {
-            logger.warn(logContext, "Job was already claimed or changed");
-            return;
-        }
+            if (updated.count === 0) {
+                logger.warn(logContext, "Job was already claimed or changed");
+                return;
+            }
 
-        const prevAttempts = await prisma.jobAttempt.count({
-            where: { jobId },
-        });
+            const prevAttempts = await prisma.jobAttempt.count({
+                where: { jobId },
+            });
 
-        const attemptNumber = prevAttempts + 1;
+            const attemptNumber = prevAttempts + 1;
 
-        const attempt = await prisma.jobAttempt.create({
-            data: {
-                jobId,
-                attemptNumber,
-                status: "RUNNING",
-                startedAt: new Date(),
-            },
-        });
-
-        logger.info(
-            { ...logContext, attemptNumber },
-            "Job attempt started"
-        );
-
-        try {
-            await new Promise((resolve) => setTimeout(resolve, 3000));
-
-            await prisma.$transaction([
-                prisma.jobAttempt.update({
-                    where: { id: attempt.id },
-                    data: {
-                        status: "SUCCEEDED",
-                        finishedAt: new Date(),
-                    },
-                }),
-
-                prisma.job.update({
-                    where: { id: jobId },
-                    data: {
-                        status: "COMPLETED",
-                        result: {
-                            message: "Job processed successfully",
-                        },
-                    },
-                }),
-            ]);
+            const attempt = await prisma.jobAttempt.create({
+                data: {
+                    jobId,
+                    attemptNumber,
+                    status: "RUNNING",
+                    startedAt: new Date(),
+                },
+            });
 
             logger.info(
                 { ...logContext, attemptNumber },
-                "Job completed successfully"
+                "Job attempt started"
             );
 
-        } catch (error) {
-            const errorMessage =
-                error instanceof Error
-                    ? error.message
-                    : "Unknown processing error";
 
-            const maxAttempts = bullJob.opts.attempts ?? 1;
-            const isLastAttempt =
-                bullJob.attemptsMade + 1 >= maxAttempts;
+            try {
 
-            await prisma.$transaction([
-                prisma.jobAttempt.update({
-                    where: { id: attempt.id },
-                    data: {
-                        status: "FAILED",
-                        errorMessage,
-                        finishedAt: new Date(),
-                    },
-                }),
 
-                prisma.job.update({
-                    where: { id: jobId },
-                    data: {
-                        status: isLastAttempt ? "FAILED" : "PENDING",
-                    },
-                }),
-            ]);
+                const result = await taskProcessor(job.payload);
 
-            logger.error(
-                {
-                    ...logContext,
-                    err: error,
-                    attemptNumber: bullJob.attemptsMade + 1,
-                    maxAttempts,
-                },
-                "Job processing attempt failed"
-            );
+                await prisma.$transaction([
+                    prisma.jobAttempt.update({
+                        where: { id: attempt.id },
+                        data: {
+                            status: "SUCCEEDED",
+                            finishedAt: new Date(),
+                        },
+                    }),
 
-            if (isLastAttempt) {
-                try {
-                    await deadLetterQueue.add(
-                        "dead-letter-job",
-                        {
-                            jobId,
-                            correlationId,
+                    prisma.job.update({
+                        where: { id: jobId },
+                        data: {
+                            status: "COMPLETED",
+                            result: result,
+                        },
+                    }),
+                ]);
+
+                logger.info(
+                    { ...logContext, attemptNumber },
+                    "Job completed successfully"
+                );
+
+            } catch (error) {
+                const errorMessage =
+                    error instanceof Error
+                        ? error.message
+                        : "Unknown processing error";
+
+                const maxAttempts = bullJob.opts.attempts ?? 1;
+                const isLastAttempt =
+                    bullJob.attemptsMade + 1 >= maxAttempts;
+
+                await prisma.$transaction([
+                    prisma.jobAttempt.update({
+                        where: { id: attempt.id },
+                        data: {
+                            status: "FAILED",
                             errorMessage,
-                            failedAt: new Date().toISOString(),
-                            attemptsMade: bullJob.attemptsMade + 1,
+                            finishedAt: new Date(),
                         },
-                        {
-                            jobId: `${jobId}-dead-letter-${attemptNumber}`,
-                        }
-                    );
+                    }),
 
-                    await prisma.job.update({
+                    prisma.job.update({
                         where: { id: jobId },
                         data: {
-                            deadLetteredAt: new Date(),
-                            deadLetterError: null,
+                            status: isLastAttempt ? "FAILED" : "PENDING",
                         },
-                    });
+                    }),
+                ]);
 
-                    logger.warn(
-                        { ...logContext, errorMessage },
-                        "Job moved to dead-letter queue"
-                    );
+                logger.error(
+                    {
+                        ...logContext,
+                        err: error,
+                        attemptNumber: bullJob.attemptsMade + 1,
+                        maxAttempts,
+                    },
+                    "Job processing attempt failed"
+                );
 
-                } catch (dlqError) {
-                    const dlqErrorMessage =
-                        dlqError instanceof Error
-                            ? dlqError.message
-                            : "Unknown DLQ delivery error";
+                if (isLastAttempt) {
+                    try {
+                        await deadLetterQueue.add(
+                            "dead-letter-job",
+                            {
+                                jobId,
+                                correlationId,
+                                errorMessage,
+                                failedAt: new Date().toISOString(),
+                                attemptsMade: bullJob.attemptsMade + 1,
+                            },
+                            {
+                                jobId: `${jobId}-dead-letter-${attemptNumber}`,
+                            }
+                        );
 
-                    await prisma.job.update({
-                        where: { id: jobId },
-                        data: {
-                            deadLetterError: dlqErrorMessage,
-                        },
-                    });
+                        await prisma.job.update({
+                            where: { id: jobId },
+                            data: {
+                                deadLetteredAt: new Date(),
+                                deadLetterError: null,
+                            },
+                        });
 
-                    logger.error(
-                        { ...logContext, err: dlqError },
-                        "Failed to enqueue job in dead-letter queue"
-                    );
+                        logger.warn(
+                            { ...logContext, errorMessage },
+                            "Job moved to dead-letter queue"
+                        );
+
+                    } catch (dlqError) {
+                        const dlqErrorMessage =
+                            dlqError instanceof Error
+                                ? dlqError.message
+                                : "Unknown DLQ delivery error";
+
+                        await prisma.job.update({
+                            where: { id: jobId },
+                            data: {
+                                deadLetterError: dlqErrorMessage,
+                            },
+                        });
+
+                        logger.error(
+                            { ...logContext, err: dlqError },
+                            "Failed to enqueue job in dead-letter queue"
+                        );
+                    }
                 }
-            }
 
-            throw error;
-        }
-    },
-    {
-        connection: {
-            host: process.env.REDIS_HOST || "localhost",
-            port: Number(process.env.REDIS_PORT || 6379),
+                throw error;
+            }
         },
-        concurrency: 5,
-    }
-);
+        {
+            connection: {
+                host: process.env.REDIS_HOST || "localhost",
+                port: Number(process.env.REDIS_PORT || 6379),
+            },
+            concurrency: 5,
+        }
+    );
+}
+
+const worker = createTaskWorker();
 
 // BullMQ events
 
@@ -300,4 +308,4 @@ async function gracefulShutdown(signal: string) {
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 
-export { worker, heartbeatRedis, heartbeatTimer };
+export { createTaskWorker, worker, heartbeatRedis, heartbeatTimer };

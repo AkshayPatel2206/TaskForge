@@ -10,6 +10,7 @@ import prisma from "../src/lib/prisma.js";
 import { jobQueue } from "../src/lib/queue.js";
 import {
     publishPendingEvents,
+    recoverStaleEvents,
     heartbeatRedis,
     heartbeatTimer,
 } from "../src/workers/outbox-publisher.js";
@@ -261,6 +262,128 @@ describe("Outbox Publisher - Publishing", () => {
             }
         }
     });
+
+
+    it("should recover a stale PROCESSING event back to PENDING", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+        let eventId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `outbox-stale-${Date.now()}@example.com`,
+                    name: "Outbox Stale Test User",
+                },
+            });
+
+            userId = user.id;
+
+            const job = await prisma.job.create({
+                data: {
+                    title: "Stale Outbox Test",
+                    payload: { task: "test" },
+                    userId: user.id,
+                },
+            });
+
+            jobId = job.id;
+
+            const event = await prisma.outboxEvent.create({
+                data: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        jobId: job.id,
+                        correlationId: "outbox-stale-test",
+                    },
+                    status: "PROCESSING",
+                    claimedAt: new Date(Date.now() - 120_000),
+                    retryCount: 0,
+                },
+            });
+
+            eventId = event.id;
+
+            await recoverStaleEvents();
+
+            const updatedEvent =
+                await prisma.outboxEvent.findUnique({
+                    where: { id: event.id },
+                });
+
+            expect(updatedEvent?.status).toBe("PENDING");
+            expect(updatedEvent?.retryCount).toBe(1);
+            expect(updatedEvent?.claimedAt).toBeNull();
+            expect(updatedEvent?.lastError).toBe(
+                "Publisher timed out. Event moved back to PENDING."
+            );
+        } finally {
+            if (eventId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: { id: eventId },
+                });
+            }
+
+            if (jobId) {
+                await prisma.jobAttempt.deleteMany({
+                    where: { jobId },
+                });
+
+                await prisma.job.deleteMany({
+                    where: { id: jobId },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+
+    it("should mark a stale event FAILED when max retries are reached", async () => {
+        let eventId: string | undefined;
+
+        try {
+            const event = await prisma.outboxEvent.create({
+                data: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        jobId: "stale-max-retry-test",
+                    },
+                    status: "PROCESSING",
+                    claimedAt: new Date(Date.now() - 120_000),
+                    retryCount: 4,
+                },
+            });
+
+            eventId = event.id;
+
+            await recoverStaleEvents();
+
+            const updatedEvent =
+                await prisma.outboxEvent.findUnique({
+                    where: { id: event.id },
+                });
+
+            expect(updatedEvent?.status).toBe("FAILED");
+            expect(updatedEvent?.retryCount).toBe(5);
+            expect(updatedEvent?.claimedAt).toBeNull();
+            expect(updatedEvent?.lastError).toBe(
+                "Publisher timed out and exceeded max retries."
+            );
+        } finally {
+            if (eventId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: { id: eventId },
+                });
+            }
+        }
+    });
+
+
 
 
 });
