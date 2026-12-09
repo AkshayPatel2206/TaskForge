@@ -366,7 +366,6 @@ describe("Job ownership authorization", () => {
         }
     });
 
-
     it("should reject invalid job list query parameters", async () => {
         let userId: string | undefined;
 

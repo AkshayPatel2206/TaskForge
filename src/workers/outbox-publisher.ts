@@ -4,7 +4,8 @@ import logger from "../lib/logger.js";
 import prisma from "../lib/prisma.js";
 import { jobQueue } from "../lib/queue.js";
 import { Redis } from "ioredis";
-
+import { pathToFileURL } from "node:url";
+import { resolve } from "node:path";
 const POLL_INTERVAL = 5000;
 const MAX_OUTBOX_RETRIES = 5;
 
@@ -53,7 +54,7 @@ let isRunning = true;
 logger.info("Outbox publisher file is executing...");
 
 // Recover stale outbox events
-async function recoverStaleEvents() {
+export async function recoverStaleEvents() {
     const staleTime = new Date(Date.now() - 60 * 1000);
 
     const failedStale = await prisma.outboxEvent.updateMany({
@@ -112,7 +113,7 @@ async function recoverStaleEvents() {
 }
 
 // Publish pending outbox events to BullMQ
-async function publishPendingEvents() {
+export async function publishPendingEvents() {
     const events = await prisma.outboxEvent.findMany({
         where: {
             status: "PENDING",
@@ -279,35 +280,42 @@ async function shutdown(signal: string) {
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-try {
-    await startOutboxPublisher();
-} catch (error) {
-    logger.error(
-        { err: error },
-        "Outbox publisher stopped unexpectedly"
-    );
-    process.exitCode = 1;
-} finally {
-    clearInterval(heartbeatTimer);
+const isMain =
+    process.argv[1] &&
+    import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
+if (isMain) {
     try {
-        await heartbeatRedis.del(
-            "taskforge:health:outbox-publisher"
-        );
-
-        logger.info("Outbox publisher heartbeat removed.");
+        await startOutboxPublisher();
     } catch (error) {
         logger.error(
             { err: error },
-            "Failed to remove outbox publisher heartbeat"
+            "Outbox publisher stopped unexpectedly"
         );
+        process.exitCode = 1;
+    } finally {
+        clearInterval(heartbeatTimer);
+
+        try {
+            await heartbeatRedis.del(
+                "taskforge:health:outbox-publisher"
+            );
+
+            logger.info("Outbox publisher heartbeat removed.");
+        } catch (error) {
+            logger.error(
+                { err: error },
+                "Failed to remove outbox publisher heartbeat"
+            );
+        }
+
+        await Promise.all([
+            jobQueue.close(),
+            prisma.$disconnect(),
+            heartbeatRedis.quit(),
+        ]);
+
+        logger.info("Outbox publisher stopped.");
     }
-
-    await Promise.all([
-        jobQueue.close(),
-        prisma.$disconnect(),
-        heartbeatRedis.quit(),
-    ]);
-
-    logger.info("Outbox publisher stopped.");
 }
+export { heartbeatRedis, heartbeatTimer };
