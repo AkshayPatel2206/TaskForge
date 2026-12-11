@@ -2,13 +2,13 @@
 import "dotenv/config";
 import logger from "../lib/logger.js";
 import prisma from "../lib/prisma.js";
-import { jobQueue } from "../lib/queue.js";
+import { deadLetterQueue, jobQueue } from "../lib/queue.js";
 import { Redis } from "ioredis";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 const POLL_INTERVAL = 5000;
 const MAX_OUTBOX_RETRIES = 5;
-
+const STALE_JOB_TIMEOUT_MS = 60_000;
 // Outbox publisher heartbeat
 const heartbeatRedis = new Redis({
     host: process.env.REDIS_HOST || "localhost",
@@ -110,6 +110,182 @@ export async function recoverStaleEvents() {
             "Recovered stale outbox events"
         );
     }
+}
+
+export async function recoverStuckJobs() {
+    const cutoff = new Date(
+        Date.now() - STALE_JOB_TIMEOUT_MS
+    );
+
+    const staleJobs = await prisma.job.findMany({
+        where: {
+            status: "RUNNING",
+            updatedAt: {
+                lt: cutoff,
+            },
+        },
+        select: {
+            id: true,
+        },
+    });
+
+    let recoveredCount = 0;
+
+    for (const job of staleJobs) {
+        const recovered = await prisma.$transaction(async (tx) => {
+            const currentJob = await tx.job.findUnique({
+                where: { id: job.id },
+                select: { recoveryCount: true },
+            });
+
+            if (!currentJob) return false;
+
+            // Maximum crash recoveries allowed
+            const MAX_JOB_RECOVERIES = 3;
+
+            if (currentJob.recoveryCount >= MAX_JOB_RECOVERIES) {
+                const update = await tx.job.updateMany({
+                    where: {
+                        id: job.id,
+                        status: "RUNNING",
+                        updatedAt: { lt: cutoff },
+                        recoveryCount: { gte: MAX_JOB_RECOVERIES },
+                    },
+                    data: {
+                        status: "FAILED",
+
+                    },
+                });
+
+                if (update.count === 0) return false;
+
+                await tx.jobAttempt.updateMany({
+                    where: {
+                        jobId: job.id,
+                        status: "RUNNING",
+                    },
+                    data: {
+                        status: "FAILED",
+                        errorMessage: "Job exceeded maximum crash recoveries.",
+                        finishedAt: new Date(),
+                    },
+                });
+
+
+
+                const latestAttempt = await tx.jobAttempt.findFirst({
+                    where: { jobId: job.id },
+                    orderBy: { attemptNumber: "desc" },
+                    select: { attemptNumber: true },
+                });
+
+                return {
+                    outcome: "FAILED" as const,
+                    attemptNumber: latestAttempt?.attemptNumber ?? 0,
+                };
+            }
+
+            const update = await tx.job.updateMany({
+                where: {
+                    id: job.id,
+                    status: "RUNNING",
+                    updatedAt: { lt: cutoff },
+                    recoveryCount: currentJob.recoveryCount,
+                },
+                data: {
+                    status: "PENDING",
+                    recoveryCount: { increment: 1 },
+                },
+            });
+
+            if (update.count === 0) return false;
+
+            await tx.jobAttempt.updateMany({
+                where: {
+                    jobId: job.id,
+                    status: "RUNNING",
+                },
+                data: {
+                    status: "FAILED",
+                    errorMessage: "Job recovered after worker timeout.",
+                    finishedAt: new Date(),
+                },
+            });
+
+            await tx.outboxEvent.create({
+                data: {
+                    eventType: "JOB_RETRIED",
+                    payload: { jobId: job.id },
+                },
+            });
+
+            return "RECOVERED";
+        });
+
+        if (recovered === "RECOVERED") {
+            recoveredCount++;
+
+            logger.warn(
+                { jobId: job.id },
+                "Stuck job recovered and queued for retry"
+            );
+        } else if (
+            typeof recovered === "object" &&
+            recovered !== null &&
+            recovered.outcome === "FAILED"
+        ) {
+            const failureReason =
+                "Job exceeded maximum crash recoveries.";
+
+            try {
+                await deadLetterQueue.add(
+                    "dead-letter-job",
+                    {
+                        jobId: job.id,
+                        errorMessage: failureReason,
+                        failedAt: new Date().toISOString(),
+                        attemptsMade: recovered.attemptNumber,
+                    },
+                    {
+                        jobId: `${job.id}-dead-letter-${recovered.attemptNumber}`,
+                    }
+                );
+
+                await prisma.job.update({
+                    where: { id: job.id },
+                    data: {
+                        deadLetteredAt: new Date(),
+                        deadLetterError: null,
+                    },
+                });
+
+                logger.warn(
+                    { jobId: job.id },
+                    "Stuck job sent to dead-letter queue"
+                );
+            } catch (error) {
+                const errorMessage =
+                    error instanceof Error
+                        ? error.message
+                        : "Unknown DLQ delivery error";
+
+                await prisma.job.update({
+                    where: { id: job.id },
+                    data: {
+                        deadLetterError: errorMessage,
+                    },
+                });
+
+                logger.error(
+                    { jobId: job.id, err: error },
+                    "Failed to send stuck job to dead-letter queue"
+                );
+            }
+        }
+
+    }
+
+    return recoveredCount;
 }
 
 // Publish pending outbox events to BullMQ
@@ -311,6 +487,7 @@ if (isMain) {
 
         await Promise.all([
             jobQueue.close(),
+            deadLetterQueue.close(),
             prisma.$disconnect(),
             heartbeatRedis.quit(),
         ]);

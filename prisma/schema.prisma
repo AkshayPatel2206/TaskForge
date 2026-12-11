@@ -48,9 +48,13 @@ model Job {
   user            User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   deadLetteredAt  DateTime?
   deadLetterError String?
+  recoveryCount Int @default(0)
+  idempotencyKey String? @db.VarChar(255)
+  requestHash String? @db.VarChar(64)
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
-
+  
+  @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
   @@index([status, createdAt])
 }

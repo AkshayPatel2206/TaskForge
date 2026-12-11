@@ -5,6 +5,7 @@ import prisma from "../lib/prisma.js";
 import { isAuthenticated } from "../middleware/auth.middleware.js";
 import { createJobSchema } from "../schemas/job.schema.js";
 import logger from "../lib/logger.js";
+import { createHash } from "node:crypto";
 const router = Router();
 
 router.use(isAuthenticated);
@@ -233,8 +234,42 @@ router.post("/", async (req, res, next) => {
     return next(validation.error);
   }
 
+  const { title, payload } = validation.data;
+  const idempotencyKey = req.header("Idempotency-Key");
+
+  const requestHash = createHash("sha256")
+    .update(JSON.stringify({
+      title,
+      payload: payload ?? null,
+    }))
+    .digest("hex");
+
   try {
-    const { title, payload } = validation.data;
+    if (idempotencyKey) {
+      const existingJob = await prisma.job.findUnique({
+        where: {
+          userId_idempotencyKey: {
+            userId: req.user!.id,
+            idempotencyKey
+          },
+        },
+      })
+
+      if (existingJob) {
+
+        if (existingJob.requestHash !== requestHash) {
+          return res.status(409).json({
+            success: false,
+            message: "Idempotency key already used with a different request.",
+          });
+        }
+        return res.status(200).json({
+          success: true,
+          data: existingJob,
+          message: "Job already exists. Returning existing job.",
+        });
+      }
+    }
 
     // Create Job and OutboxEvent in one transaction
     const result = await prisma.$transaction(async (tx) => {
@@ -247,11 +282,13 @@ router.post("/", async (req, res, next) => {
           ...(payload !== undefined
             ? { payload: payload as object }
             : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(idempotencyKey ? { requestHash } : {}),
         },
       });
 
       // 2. Create Outbox Event in PostgreSQL
-      const event = await tx.outboxEvent.create({
+      await tx.outboxEvent.create({
         data: {
           eventType: "JOB_CREATED",
           payload: {
@@ -261,7 +298,7 @@ router.post("/", async (req, res, next) => {
         },
       });
 
-      return { job, event };
+      return { job };
     });
 
     // Return successful response
@@ -272,6 +309,42 @@ router.post("/", async (req, res, next) => {
     });
 
   } catch (error) {
+    if (
+      idempotencyKey &&
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "P2002"
+    ) {
+      const existingJob = await prisma.job.findUnique({
+        where: {
+          userId_idempotencyKey: {
+            userId: req.user!.id,
+            idempotencyKey,
+          },
+        },
+      });
+
+
+
+      if (existingJob) {
+        if (existingJob.requestHash !== requestHash) {
+          return res.status(409).json({
+            success: false,
+            message: "Idempotency key already used with a different request.",
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          data: existingJob,
+          message: "Job already exists. Returning existing job.",
+        });
+      }
+
+
+    }
+
     return next(error);
   }
 });

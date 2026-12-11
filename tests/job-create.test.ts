@@ -79,4 +79,416 @@ describe("Job API - Creation", () => {
             }
         }
     });
+
+
+    it("should return the existing job for a duplicate idempotency key", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `idempotency-${Date.now()}@example.com`,
+                    name: "Idempotency Test User",
+                },
+            });
+
+            userId = user.id;
+
+            const token = jwt.sign(
+                { sub: user.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const firstResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "test-key-123")
+                .send({
+                    title: "First Job",
+                    payload: { task: "test" },
+                });
+
+            expect(firstResponse.status).toBe(201);
+
+            jobId = firstResponse.body.data.id;
+
+            const secondResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "test-key-123")
+                .send({
+                    title: "First Job",
+                    payload: { task: "test" },
+                });
+
+            expect(secondResponse.status).toBe(200);
+            expect(secondResponse.body.data.id).toBe(jobId);
+
+            const jobs = await prisma.job.findMany({
+                where: {
+                    userId,
+                    idempotencyKey: "test-key-123",
+                },
+            });
+
+            expect(jobs).toHaveLength(1);
+
+        } finally {
+            if (jobId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: {
+                        eventType: "JOB_CREATED",
+                        payload: {
+                            path: ["jobId"],
+                            equals: jobId,
+                        },
+                    },
+                });
+
+                await prisma.job.deleteMany({
+                    where: { id: jobId },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+
+    it("should create separate jobs for different idempotency keys", async () => {
+        let userId: string | undefined;
+        const jobIds: string[] = [];
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `different-keys-${Date.now()}@example.com`,
+                    name: "Different Keys Test User",
+                },
+            });
+
+            userId = user.id;
+
+            const token = jwt.sign(
+                { sub: user.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const firstResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "key-1")
+                .send({ title: "Job One" });
+
+            const secondResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "key-2")
+                .send({ title: "Job Two" });
+
+            expect(firstResponse.status).toBe(201);
+            expect(secondResponse.status).toBe(201);
+
+            jobIds.push(
+                firstResponse.body.data.id,
+                secondResponse.body.data.id
+            );
+
+            expect(firstResponse.body.data.id)
+                .not.toBe(secondResponse.body.data.id);
+
+            const jobs = await prisma.job.findMany({
+                where: {
+                    userId,
+                    idempotencyKey: {
+                        in: ["key-1", "key-2"],
+                    },
+                },
+            });
+
+            expect(jobs).toHaveLength(2);
+
+        } finally {
+            if (jobIds.length > 0) {
+                await prisma.outboxEvent.deleteMany({
+                    where: {
+                        eventType: "JOB_CREATED",
+                        OR: jobIds.map((id) => ({
+                            payload: {
+                                path: ["jobId"],
+                                equals: id,
+                            },
+                        })),
+                    },
+                });
+
+                await prisma.job.deleteMany({
+                    where: { id: { in: jobIds } },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+
+    it("should allow different users to use the same idempotency key", async () => {
+        const userIds: string[] = [];
+        const jobIds: string[] = [];
+
+        try {
+            const user1 = await prisma.user.create({
+                data: {
+                    email: `same-key-user1-${Date.now()}@example.com`,
+                    name: "User One",
+                },
+            });
+
+            const user2 = await prisma.user.create({
+                data: {
+                    email: `same-key-user2-${Date.now()}@example.com`,
+                    name: "User Two",
+                },
+            });
+
+            userIds.push(user1.id, user2.id);
+
+            const token1 = jwt.sign(
+                { sub: user1.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const token2 = jwt.sign(
+                { sub: user2.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const firstResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token1}`)
+                .set("Idempotency-Key", "shared-key")
+                .send({ title: "User One Job" });
+
+            const secondResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token2}`)
+                .set("Idempotency-Key", "shared-key")
+                .send({ title: "User Two Job" });
+
+            expect(firstResponse.status).toBe(201);
+            expect(secondResponse.status).toBe(201);
+
+            jobIds.push(
+                firstResponse.body.data.id,
+                secondResponse.body.data.id
+            );
+
+            expect(firstResponse.body.data.id)
+                .not.toBe(secondResponse.body.data.id);
+
+            expect(firstResponse.body.data.userId).toBe(user1.id);
+            expect(secondResponse.body.data.userId).toBe(user2.id);
+
+        } finally {
+            if (jobIds.length > 0) {
+                await prisma.outboxEvent.deleteMany({
+                    where: {
+                        eventType: "JOB_CREATED",
+                        OR: jobIds.map((id) => ({
+                            payload: {
+                                path: ["jobId"],
+                                equals: id,
+                            },
+                        })),
+                    },
+                });
+
+                await prisma.job.deleteMany({
+                    where: { id: { in: jobIds } },
+                });
+            }
+
+            if (userIds.length > 0) {
+                await prisma.user.deleteMany({
+                    where: { id: { in: userIds } },
+                });
+            }
+        }
+    });
+
+
+    it("should prevent duplicate jobs from concurrent requests", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `concurrent-${Date.now()}@example.com`,
+                    name: "Concurrent Test User",
+                },
+            });
+
+            userId = user.id;
+
+            const token = jwt.sign(
+                { sub: user.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const makeRequest = () =>
+                request(app)
+                    .post("/api/jobs")
+                    .set("Authorization", `Bearer ${token}`)
+                    .set("Idempotency-Key", "concurrent-key")
+                    .send({ title: "Concurrent Job" });
+
+            const [response1, response2] = await Promise.all([
+                makeRequest(),
+                makeRequest(),
+            ]);
+
+            const responses = [response1, response2];
+
+            expect(responses.map(r => r.status).sort())
+                .toEqual([200, 201]);
+
+            const jobIds = responses.map(r => r.body.data.id);
+
+            jobId = jobIds[0];
+
+            expect(jobIds[0]).toBe(jobIds[1]);
+
+            const jobs = await prisma.job.findMany({
+                where: {
+                    userId,
+                    idempotencyKey: "concurrent-key",
+                },
+            });
+
+            expect(jobs).toHaveLength(1);
+
+            const events = await prisma.outboxEvent.findMany({
+                where: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        path: ["jobId"],
+                        equals: jobId,
+                    },
+                },
+            });
+
+            expect(events).toHaveLength(1);
+
+        } finally {
+            if (jobId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: {
+                        eventType: "JOB_CREATED",
+                        payload: {
+                            path: ["jobId"],
+                            equals: jobId,
+                        },
+                    },
+                });
+
+                await prisma.job.deleteMany({
+                    where: { id: jobId },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+
+    it("should return 409 when the same idempotency key is used with a different request", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `idempotency-mismatch-${Date.now()}@example.com`,
+                    name: "Idempotency Mismatch Test User",
+                },
+            });
+
+            userId = user.id;
+
+            const token = jwt.sign(
+                { sub: user.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const firstResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "mismatch-test-key")
+                .send({
+                    title: "Generate PDF",
+                    payload: { task: "pdf" },
+                });
+
+            expect(firstResponse.status).toBe(201);
+            jobId = firstResponse.body.data.id;
+
+            const secondResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "mismatch-test-key")
+                .send({
+                    title: "Send Email",
+                    payload: { task: "email" },
+                });
+
+            expect(secondResponse.status).toBe(409);
+            expect(secondResponse.body.success).toBe(false);
+
+            const jobs = await prisma.job.findMany({
+                where: { userId, idempotencyKey: "mismatch-test-key" },
+            });
+
+            expect(jobs).toHaveLength(1);
+        } finally {
+            if (jobId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: {
+                        eventType: "JOB_CREATED",
+                        payload: { path: ["jobId"], equals: jobId },
+                    },
+                });
+
+                await prisma.job.deleteMany({ where: { id: jobId } });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({ where: { id: userId } });
+            }
+        }
+    });
+
+
+
+
+
 });
