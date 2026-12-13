@@ -20,6 +20,8 @@ heartbeatRedis.on("error", (error) => {
 // Update heartbeat every 10 seconds
 const HEARTBEAT_INTERVAL = 10_000;
 const HEARTBEAT_TTL = 30;
+const SHUTDOWN_TIMEOUT = 30_000;
+const JOB_TIMEOUT = 30_000;
 
 async function updateWorkerHeartbeat() {
     try {
@@ -120,8 +122,29 @@ function createTaskWorker(
 
             try {
 
+                const controller = new AbortController();
 
-                const result = await taskProcessor(job.payload);
+                const timeout = setTimeout(() => {
+                    logger.warn(
+                        { ...logContext, timeout: JOB_TIMEOUT },
+                        "Job execution timed out. Aborting task."
+                    );
+
+                    controller.abort(
+                        new Error(`Job timed out after ${JOB_TIMEOUT}ms`)
+                    );
+                }, JOB_TIMEOUT);
+
+                let result: Awaited<ReturnType<typeof taskProcessor>>;
+
+                try {
+                    result = await taskProcessor(
+                        job.payload,
+                        controller.signal
+                    );
+                } finally {
+                    clearTimeout(timeout);
+                }
 
                 await prisma.$transaction([
                     prisma.jobAttempt.update({
@@ -279,10 +302,24 @@ worker.on("error", (error) => {
 
 logger.info("TaskForge worker is running");
 
+
+
+
 // Graceful shutdown
 
+
+let isShuttingDown = false;
+
 async function gracefulShutdown(signal: string) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
     logger.info(`${signal} received. Shutting down worker...`);
+
+    const shutdownTimer = setTimeout(() => {
+        logger.fatal("Worker shutdown timed out. Forcing exit.");
+        process.exit(1);
+    }, SHUTDOWN_TIMEOUT);
 
     try {
         await worker.close();
@@ -298,14 +335,26 @@ async function gracefulShutdown(signal: string) {
         await prisma.$disconnect();
         logger.info("Prisma disconnected successfully.");
 
+        clearTimeout(shutdownTimer);
+
+        logger.info("Worker shut down gracefully.");
         process.exit(0);
+
     } catch (error) {
-        logger.error({ err: error }, "Error during graceful shutdown");
+        clearTimeout(shutdownTimer);
+
+        logger.error(
+            { err: error },
+            "Error during graceful shutdown"
+        );
+
         process.exit(1);
     }
 }
 
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+
+process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+
 
 export { createTaskWorker, worker, heartbeatRedis, heartbeatTimer };
