@@ -6,9 +6,11 @@ import { deadLetterQueue, jobQueue } from "../lib/queue.js";
 import { Redis } from "ioredis";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+
 const POLL_INTERVAL = 5000;
 const MAX_OUTBOX_RETRIES = 5;
 const STALE_JOB_TIMEOUT_MS = 60_000;
+
 // Outbox publisher heartbeat
 const heartbeatRedis = new Redis({
     host: process.env.REDIS_HOST || "localhost",
@@ -340,6 +342,23 @@ export async function publishPendingEvents() {
                 throw new Error("Outbox event does not contain jobId.");
             }
 
+            const job = await prisma.job.findUnique({
+                where: { id: jobId },
+                select: { priority: true },
+            });
+
+            if (!job) {
+                throw new Error(`Job not found: ${jobId}`);
+            }
+
+            const priorityMap = {
+                HIGH: 1,
+                NORMAL: 5,
+                LOW: 10,
+            };
+
+            const queuePriority = priorityMap[job.priority];
+
             const queueJobId =
                 event.eventType === "JOB_RETRIED"
                     ? `${jobId}-retry-${event.id}`
@@ -351,6 +370,7 @@ export async function publishPendingEvents() {
                 { jobId, correlationId },
                 {
                     jobId: queueJobId,
+                    priority: queuePriority,
                     attempts: 3,
                     backoff: {
                         type: "exponential",

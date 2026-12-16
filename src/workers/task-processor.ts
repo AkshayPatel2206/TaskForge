@@ -21,7 +21,7 @@ export async function processTask(
         const timer = setTimeout(() => {
             cleanup();
             resolve();
-        }, 35000);
+        }, 1000);
 
         if (signal?.aborted) {
             onAbort();

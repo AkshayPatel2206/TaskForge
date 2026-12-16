@@ -27,6 +27,12 @@ enum AttemptStatus {
   FAILED
 }
 
+enum JobPriority {
+  HIGH
+  NORMAL
+  LOW
+}
+
 model User {
   id           String   @id @default(cuid())
   email        String   @unique
@@ -51,6 +57,7 @@ model Job {
   recoveryCount Int @default(0)
   idempotencyKey String? @db.VarChar(255)
   requestHash String? @db.VarChar(64)
+  priority JobPriority @default(NORMAL)
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
   

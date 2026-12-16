@@ -640,6 +640,91 @@ describe("Outbox Publisher - Publishing", () => {
         }
     });
 
+    it.each([
+        { priority: "HIGH", bullPriority: 1 },
+        { priority: "NORMAL", bullPriority: 5 },
+        { priority: "LOW", bullPriority: 10 },
+    ] as const)(
+        "should publish $priority jobs with BullMQ priority $bullPriority",
+        async ({ priority, bullPriority }) => {
+            let userId: string | undefined;
+            let jobId: string | undefined;
+            let eventId: string | undefined;
+
+            try {
+                const user = await prisma.user.create({
+                    data: {
+                        email: `priority-outbox-${priority}-${Date.now()}@example.com`,
+                        name: "Priority Outbox Test User",
+                    },
+                });
+
+                userId = user.id;
+
+                const job = await prisma.job.create({
+                    data: {
+                        title: `${priority} Priority Test`,
+                        payload: { task: "priority-test" },
+                        userId: user.id,
+                        priority,
+                    },
+                });
+
+                jobId = job.id;
+
+                const event = await prisma.outboxEvent.create({
+                    data: {
+                        eventType: "JOB_CREATED",
+                        payload: {
+                            jobId: job.id,
+                            correlationId: `priority-${priority}-test`,
+                        },
+                    },
+                });
+
+                eventId = event.id;
+
+                await publishPendingEvents();
+
+                const queueJob = await jobQueue.getJob(job.id);
+
+                expect(queueJob).toBeDefined();
+                expect(queueJob?.opts.priority).toBe(bullPriority);
+
+                const updatedEvent = await prisma.outboxEvent.findUnique({
+                    where: { id: event.id },
+                });
+
+                expect(updatedEvent?.status).toBe("PUBLISHED");
+            } finally {
+                if (jobId) {
+                    await jobQueue.remove(jobId).catch(() => { });
+
+                    await prisma.jobAttempt.deleteMany({
+                        where: { jobId },
+                    });
+
+                    await prisma.job.deleteMany({
+                        where: { id: jobId },
+                    });
+                }
+
+                if (eventId) {
+                    await prisma.outboxEvent.deleteMany({
+                        where: { id: eventId },
+                    });
+                }
+
+                if (userId) {
+                    await prisma.user.deleteMany({
+                        where: { id: userId },
+                    });
+                }
+            }
+        }
+    );
+
+
 
 
 

@@ -487,6 +487,200 @@ describe("Job API - Creation", () => {
         }
     });
 
+    // Helper: create an authenticated test user
+    async function createPriorityTestUser(label: string) {
+        const user = await prisma.user.create({
+            data: {
+                email: `priority-${label}-${Date.now()}@example.com`,
+                name: "Priority Test User",
+            },
+        });
+
+        const token = jwt.sign(
+            { sub: user.id },
+            process.env.JWT_SECRET!,
+            { expiresIn: "1h" }
+        );
+
+        return { user, token };
+    }
+
+    // Helper: clean up jobs, outbox events, and user
+    async function cleanupPriorityTestUser(userId: string) {
+        const jobs = await prisma.job.findMany({
+            where: { userId },
+            select: { id: true },
+        });
+
+        const jobIds = jobs.map((job) => job.id);
+
+        if (jobIds.length > 0) {
+            await prisma.outboxEvent.deleteMany({
+                where: {
+                    eventType: "JOB_CREATED",
+                    OR: jobIds.map((id) => ({
+                        payload: {
+                            path: ["jobId"],
+                            equals: id,
+                        },
+                    })),
+                },
+            });
+
+            await prisma.job.deleteMany({
+                where: { id: { in: jobIds } },
+            });
+        }
+
+        await prisma.user.deleteMany({
+            where: { id: userId },
+        });
+    }
+
+    // TEST 1: HIGH priority
+    it("should create a job with HIGH priority", async () => {
+        const { user, token } = await createPriorityTestUser("high");
+
+        try {
+            const response = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    title: "High Priority Job",
+                    priority: "HIGH",
+                });
+
+            expect(response.status).toBe(201);
+            expect(response.body.data.priority).toBe("HIGH");
+
+            const savedJob = await prisma.job.findUnique({
+                where: { id: response.body.data.id },
+            });
+
+            expect(savedJob?.priority).toBe("HIGH");
+        } finally {
+            await cleanupPriorityTestUser(user.id);
+        }
+    });
+
+    // TEST 2: LOW priority
+    it("should create a job with LOW priority", async () => {
+        const { user, token } = await createPriorityTestUser("low");
+
+        try {
+            const response = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    title: "Low Priority Job",
+                    priority: "LOW",
+                });
+
+            expect(response.status).toBe(201);
+            expect(response.body.data.priority).toBe("LOW");
+
+            const savedJob = await prisma.job.findUnique({
+                where: { id: response.body.data.id },
+            });
+
+            expect(savedJob?.priority).toBe("LOW");
+        } finally {
+            await cleanupPriorityTestUser(user.id);
+        }
+    });
+
+    // TEST 3: Default NORMAL priority
+    it("should assign NORMAL priority when priority is not provided", async () => {
+        const { user, token } = await createPriorityTestUser("default");
+
+        try {
+            const response = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    title: "Default Priority Job",
+                });
+
+            expect(response.status).toBe(201);
+            expect(response.body.data.priority).toBe("NORMAL");
+
+            const savedJob = await prisma.job.findUnique({
+                where: { id: response.body.data.id },
+            });
+
+            expect(savedJob?.priority).toBe("NORMAL");
+        } finally {
+            await cleanupPriorityTestUser(user.id);
+        }
+    });
+
+    // TEST 4: Invalid priority
+    it("should reject an invalid priority", async () => {
+        const { user, token } = await createPriorityTestUser("invalid");
+
+        try {
+            const response = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    title: "Invalid Priority Job",
+                    priority: "URGENT",
+                });
+
+            expect(response.status).toBe(400);
+
+            const jobs = await prisma.job.findMany({
+                where: { userId: user.id },
+            });
+
+            expect(jobs).toHaveLength(0);
+        } finally {
+            await cleanupPriorityTestUser(user.id);
+        }
+    });
+
+    // TEST 5: Idempotency key with different priority
+    it("should return 409 when the same idempotency key is used with a different priority", async () => {
+        const { user, token } = await createPriorityTestUser("idempotency");
+
+        try {
+            const firstResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "priority-mismatch-key")
+                .send({
+                    title: "Priority Idempotency Job",
+                    priority: "HIGH",
+                });
+
+            expect(firstResponse.status).toBe(201);
+
+            const secondResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "priority-mismatch-key")
+                .send({
+                    title: "Priority Idempotency Job",
+                    priority: "LOW",
+                });
+
+            expect(secondResponse.status).toBe(409);
+
+            const jobs = await prisma.job.findMany({
+                where: {
+                    userId: user.id,
+                    idempotencyKey: "priority-mismatch-key",
+                },
+            });
+
+            expect(jobs).toHaveLength(1);
+            expect(jobs[0].priority).toBe("HIGH");
+        } finally {
+            await cleanupPriorityTestUser(user.id);
+        }
+    });
+
+
 
 
 
