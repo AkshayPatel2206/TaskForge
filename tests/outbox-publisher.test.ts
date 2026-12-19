@@ -723,6 +723,55 @@ describe("Outbox Publisher - Publishing", () => {
             }
         }
     );
+    it("should publish delayed jobs with the correct delay", async () => {
+        const user = await prisma.user.create({
+            data: {
+                email: `delayed-job-${Date.now()}@example.com`,
+                name: "Delayed Job Test User",
+            },
+        });
+
+        const scheduledAt = new Date(Date.now() + 60_000);
+
+        const job = await prisma.job.create({
+            data: {
+                title: "Delayed Job Test",
+                userId: user.id,
+                scheduledAt,
+            },
+        });
+
+        const event = await prisma.outboxEvent.create({
+            data: {
+                eventType: "JOB_CREATED",
+                payload: {
+                    jobId: job.id,
+                    correlationId: "delayed-job-test",
+                },
+            },
+        });
+
+        try {
+            await publishPendingEvents();
+
+            const queueJob = await jobQueue.getJob(job.id);
+
+            expect(queueJob).toBeDefined();
+            expect(queueJob?.opts.delay).toBeGreaterThan(0);
+            expect(queueJob?.opts.delay).toBeLessThanOrEqual(60_000);
+
+            const updatedEvent = await prisma.outboxEvent.findUnique({
+                where: { id: event.id },
+            });
+
+            expect(updatedEvent?.status).toBe("PUBLISHED");
+        } finally {
+            await jobQueue.remove(job.id).catch(() => { });
+            await prisma.outboxEvent.deleteMany({ where: { id: event.id } });
+            await prisma.job.deleteMany({ where: { id: job.id } });
+            await prisma.user.deleteMany({ where: { id: user.id } });
+        }
+    });
 
 
 

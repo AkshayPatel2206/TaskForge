@@ -344,7 +344,7 @@ export async function publishPendingEvents() {
 
             const job = await prisma.job.findUnique({
                 where: { id: jobId },
-                select: { priority: true },
+                select: { priority: true, scheduledAt: true, },
             });
 
             if (!job) {
@@ -359,6 +359,10 @@ export async function publishPendingEvents() {
 
             const queuePriority = priorityMap[job.priority];
 
+            const delay = job.scheduledAt
+                ? Math.max(0, job.scheduledAt.getTime() - Date.now())
+                : 0;
+
             const queueJobId =
                 event.eventType === "JOB_RETRIED"
                     ? `${jobId}-retry-${event.id}`
@@ -371,6 +375,7 @@ export async function publishPendingEvents() {
                 {
                     jobId: queueJobId,
                     priority: queuePriority,
+                    delay,
                     attempts: 3,
                     backoff: {
                         type: "exponential",

@@ -60,6 +60,7 @@ model Job {
   priority JobPriority @default(NORMAL)
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
+  scheduledAt DateTime?
   
   @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])

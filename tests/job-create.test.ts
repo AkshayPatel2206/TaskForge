@@ -680,6 +680,101 @@ describe("Job API - Creation", () => {
         }
     });
 
+    it("should return 409 when the same idempotency key is reused with a different delay", async () => {
+        const user = await prisma.user.create({
+            data: {
+                email: `idempotency-delay-${Date.now()}@example.com`,
+                name: "Idempotency Delay Test User",
+            },
+        });
+
+        const token = jwt.sign(
+            { sub: user.id },
+            process.env.JWT_SECRET!,
+            { expiresIn: "1h" }
+        );
+
+        const idempotencyKey = `delay-test-${Date.now()}`;
+
+        try {
+            const firstResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", idempotencyKey)
+                .send({
+                    title: "Scheduled Report",
+                    payload: { task: "report" },
+                    priority: "NORMAL",
+                    delaySeconds: 60,
+                });
+
+            expect(firstResponse.status).toBe(201);
+
+            const secondResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", idempotencyKey)
+                .send({
+                    title: "Scheduled Report",
+                    payload: { task: "report" },
+                    priority: "NORMAL",
+                    delaySeconds: 120,
+                });
+
+            expect(secondResponse.status).toBe(409);
+
+            const jobs = await prisma.job.findMany({
+                where: {
+                    userId: user.id,
+                    idempotencyKey,
+                },
+            });
+
+            expect(jobs).toHaveLength(1);
+
+            expect(jobs[0].scheduledAt).not.toBeNull();
+
+            const events = await prisma.outboxEvent.findMany({
+                where: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        path: ["jobId"],
+                        equals: jobs[0].id,
+                    },
+                },
+            });
+
+            expect(events).toHaveLength(1);
+
+        } finally {
+            await prisma.outboxEvent.deleteMany({
+                where: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        path: ["jobId"],
+                        equals: (
+                            await prisma.job.findFirst({
+                                where: {
+                                    userId: user.id,
+                                    idempotencyKey,
+                                },
+                                select: { id: true },
+                            })
+                        )?.id,
+                    },
+                },
+            });
+
+            await prisma.job.deleteMany({
+                where: { userId: user.id },
+            });
+
+            await prisma.user.deleteMany({
+                where: { id: user.id },
+            });
+        }
+    });
+
 
 
 

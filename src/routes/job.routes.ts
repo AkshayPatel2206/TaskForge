@@ -234,7 +234,7 @@ router.post("/", async (req, res, next) => {
     return next(validation.error);
   }
 
-  const { title, payload, priority } = validation.data;
+  const { title, payload, priority, delaySeconds } = validation.data;
   const idempotencyKey = req.header("Idempotency-Key");
 
   const requestHash = createHash("sha256")
@@ -242,6 +242,7 @@ router.post("/", async (req, res, next) => {
       title,
       payload: payload ?? null,
       priority,
+      delaySeconds,
     }))
     .digest("hex");
 
@@ -281,11 +282,15 @@ router.post("/", async (req, res, next) => {
           userId: req.user!.id,
           title,
           priority,
+          scheduledAt: delaySeconds > 0
+            ? new Date(Date.now() + delaySeconds * 1000)
+            : null,
           ...(payload !== undefined
             ? { payload: payload as object }
             : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(idempotencyKey ? { requestHash } : {}),
+
         },
       });
 
