@@ -265,6 +265,10 @@ function createTaskWorker(
                 port: Number(process.env.REDIS_PORT || 6379),
             },
             concurrency: 5,
+            limiter: {
+                max: 10,
+                duration: 1000,
+            }
         }
     );
 }
