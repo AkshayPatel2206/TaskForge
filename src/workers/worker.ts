@@ -115,8 +115,15 @@ function createTaskWorker(
             });
 
             logger.info(
-                { ...logContext, attemptNumber },
-                "Job attempt started"
+                {
+                    ...logContext,
+                    attemptNumber,
+                    maxAttempts: bullJob.opts.attempts ?? 1,
+                    attemptDurationMs:
+                        Date.now() - attempt.startedAt.getTime(),
+                    willRetry: false,
+                },
+                "Job completed successfully"
             );
 
 
@@ -197,15 +204,23 @@ function createTaskWorker(
                     }),
                 ]);
 
-                logger.error(
-                    {
-                        ...logContext,
-                        err: error,
-                        attemptNumber: bullJob.attemptsMade + 1,
-                        maxAttempts,
-                    },
-                    "Job processing attempt failed"
-                );
+                const currentAttempt = bullJob.attemptsMade + 1;
+                const willRetry = !isLastAttempt;
+
+                logger.error({
+                    ...logContext,
+                    err: error,
+                    attemptNumber: currentAttempt,
+                    maxAttempts,
+                    willRetry,
+                    attemptDurationMs:
+                        Date.now() - attempt.startedAt.getTime(),
+                },
+                    willRetry
+                        ? "Job attempt failed. Retry expected."
+                        : "Job exhausted all retry attempts."
+
+                )
 
                 if (isLastAttempt) {
                     try {
@@ -232,7 +247,14 @@ function createTaskWorker(
                         });
 
                         logger.warn(
-                            { ...logContext, errorMessage },
+                            {
+                                ...logContext,
+                                errorMessage,
+                                attemptNumber: bullJob.attemptsMade + 1,
+                                maxAttempts,
+                                deadLetteredAt: new Date().toISOString(),
+                                queueName: "taskforge-dead-letter",
+                            },
                             "Job moved to dead-letter queue"
                         );
 

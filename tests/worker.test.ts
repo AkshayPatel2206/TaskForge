@@ -8,6 +8,8 @@ import {
     heartbeatTimer,
     createTaskWorker,
 } from "../src/workers/worker.js";
+import { vi } from "vitest";
+import logger from "../src/lib/logger.js";
 
 describe("Worker - Successful Processing", () => {
     it("should complete a pending job and record a successful attempt", async () => {
@@ -230,6 +232,336 @@ describe("Worker - Successful Processing", () => {
                 }
             }
         });
+    });
+    describe("Worker - Retry Observability", () => {
+        it("should log retry information when a job attempt fails", async () => {
+            const queueName = `retry-observability-${Date.now()}`;
+
+            const testQueue = new Queue(queueName, {
+                connection: {
+                    host: process.env.REDIS_HOST || "localhost",
+                    port: Number(process.env.REDIS_PORT || 6379),
+                },
+            });
+
+            const logSpy = vi.spyOn(logger, "error");
+
+            const testWorker = createTaskWorker(
+                async () => {
+                    throw new Error("Simulated processing failure");
+                },
+                queueName
+            );
+
+            let userId: string | undefined;
+            let jobId: string | undefined;
+
+            try {
+                const user = await prisma.user.create({
+                    data: {
+                        email: `retry-observability-${Date.now()}@example.com`,
+                        name: "Retry Observability Test",
+                    },
+                });
+
+                userId = user.id;
+
+                const job = await prisma.job.create({
+                    data: {
+                        title: "Retry Observability Test",
+                        userId: user.id,
+                    },
+                });
+
+                jobId = job.id;
+
+                await testWorker.waitUntilReady();
+
+                const failed = new Promise<void>((resolve, reject) => {
+                    const timeout = setTimeout(() => {
+                        testWorker.off("failed", onFailed);
+                        reject(new Error("Worker did not fail in time"));
+                    }, 8000);
+
+                    const onFailed = (bullJob: any) => {
+                        if (bullJob.data.jobId === jobId) {
+                            clearTimeout(timeout);
+                            testWorker.off("failed", onFailed);
+                            resolve();
+                        }
+                    };
+
+                    testWorker.on("failed", onFailed);
+                });
+
+                await testQueue.add(
+                    "process-job",
+                    {
+                        jobId,
+                        correlationId: "retry-observability-test",
+                    },
+                    {
+                        jobId: `retry-observability-${job.id}`,
+                        attempts: 1,
+                        removeOnFail: true,
+                    }
+                );
+
+                await failed;
+
+                const retryLog = logSpy.mock.calls.find(
+                    ([context]) =>
+                        typeof context === "object" &&
+                        context !== null &&
+                        "willRetry" in context
+                );
+
+                expect(retryLog).toBeDefined();
+
+                const context = retryLog![0] as Record<string, any>;
+
+                expect(context.attemptNumber).toBe(1);
+                expect(context.maxAttempts).toBe(1);
+                expect(context.willRetry).toBe(false);
+                expect(context.attemptDurationMs).toBeGreaterThanOrEqual(0);
+            } finally {
+                logSpy.mockRestore();
+
+                await testWorker.close();
+                await testQueue.obliterate({ force: true }).catch(() => { });
+                await testQueue.close();
+
+                if (jobId) {
+                    await prisma.jobAttempt.deleteMany({ where: { jobId } });
+                    await prisma.job.deleteMany({ where: { id: jobId } });
+                }
+
+                if (userId) {
+                    await prisma.user.deleteMany({ where: { id: userId } });
+                }
+            }
+        });
+    });
+    it("should log willRetry as true when another attempt is expected", async () => {
+        const queueName = `retry-expected-${Date.now()}`;
+
+        const testQueue = new Queue(queueName, {
+            connection: {
+                host: process.env.REDIS_HOST || "localhost",
+                port: Number(process.env.REDIS_PORT || 6379),
+            },
+        });
+
+        const logSpy = vi.spyOn(logger, "error");
+
+        const testWorker = createTaskWorker(
+            async () => {
+                throw new Error("Simulated retry failure");
+            },
+            queueName
+        );
+
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `retry-expected-${Date.now()}@example.com`,
+                    name: "Retry Expected Test",
+                },
+            });
+
+            userId = user.id;
+
+            const job = await prisma.job.create({
+                data: {
+                    title: "Retry Expected Test",
+                    userId: user.id,
+                },
+            });
+
+            jobId = job.id;
+
+            await testWorker.waitUntilReady();
+
+            const firstFailure = new Promise<void>((resolve, reject) => {
+                const timeout = setTimeout(() => {
+                    testWorker.off("failed", onFailed);
+                    reject(new Error("First retry failure was not observed"));
+                }, 8000);
+
+                const onFailed = (bullJob: any) => {
+                    if (bullJob.data.jobId === jobId) {
+                        clearTimeout(timeout);
+                        testWorker.off("failed", onFailed);
+                        resolve();
+                    }
+                };
+
+                testWorker.on("failed", onFailed);
+            });
+
+            await testQueue.add(
+                "process-job",
+                {
+                    jobId,
+                    correlationId: "retry-expected-test",
+                },
+                {
+                    jobId: `retry-expected-${job.id}`,
+                    attempts: 2,
+                    removeOnFail: true,
+                }
+            );
+
+            await firstFailure;
+
+            const retryLog = logSpy.mock.calls.find(
+                ([context]) =>
+                    typeof context === "object" &&
+                    context !== null &&
+                    "willRetry" in context &&
+                    (context as Record<string, any>).willRetry === true
+            );
+
+            expect(retryLog).toBeDefined();
+
+            const context = retryLog![0] as Record<string, any>;
+
+            expect(context.attemptNumber).toBe(1);
+            expect(context.maxAttempts).toBe(2);
+            expect(context.willRetry).toBe(true);
+            expect(context.attemptDurationMs).toBeGreaterThanOrEqual(0);
+        } finally {
+            logSpy.mockRestore();
+
+            await testWorker.close();
+            await testQueue.obliterate({ force: true }).catch(() => { });
+            await testQueue.close();
+
+            if (jobId) {
+                await prisma.jobAttempt.deleteMany({ where: { jobId } });
+                await prisma.job.deleteMany({ where: { id: jobId } });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({ where: { id: userId } });
+            }
+        }
+    });
+    it("should log DLQ information when all retry attempts are exhausted", async () => {
+        const queueName = `dlq-observability-${Date.now()}`;
+
+        const testQueue = new Queue(queueName, {
+            connection: {
+                host: process.env.REDIS_HOST || "localhost",
+                port: Number(process.env.REDIS_PORT || 6379),
+            },
+        });
+
+        const logSpy = vi.spyOn(logger, "warn");
+
+        const testWorker = createTaskWorker(
+            async () => {
+                throw new Error("Simulated DLQ failure");
+            },
+            queueName
+        );
+
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `dlq-observability-${Date.now()}@example.com`,
+                    name: "DLQ Observability Test",
+                },
+            });
+
+            userId = user.id;
+
+            const job = await prisma.job.create({
+                data: {
+                    title: "DLQ Observability Test",
+                    userId: user.id,
+                },
+            });
+
+            jobId = job.id;
+
+            await testWorker.waitUntilReady();
+
+            const failed = new Promise<void>((resolve, reject) => {
+                const timeout = setTimeout(() => {
+                    testWorker.off("failed", onFailed);
+                    reject(new Error("DLQ job did not fail in time"));
+                }, 8000);
+
+                const onFailed = (bullJob: any) => {
+                    if (bullJob.data.jobId === jobId) {
+                        clearTimeout(timeout);
+                        testWorker.off("failed", onFailed);
+                        resolve();
+                    }
+                };
+
+                testWorker.on("failed", onFailed);
+            });
+
+            await testQueue.add(
+                "process-job",
+                {
+                    jobId,
+                    correlationId: "dlq-observability-test",
+                },
+                {
+                    jobId: `dlq-observability-${job.id}`,
+                    attempts: 1,
+                    removeOnFail: true,
+                }
+            );
+
+            await failed;
+
+            const dlqLog = logSpy.mock.calls.find(
+                ([context, message]) =>
+                    typeof context === "object" &&
+                    context !== null &&
+                    "deadLetteredAt" in context &&
+                    message === "Job moved to dead-letter queue"
+            );
+
+            expect(dlqLog).toBeDefined();
+
+            const context = dlqLog![0] as Record<string, any>;
+
+            expect(context.attemptNumber).toBe(1);
+            expect(context.maxAttempts).toBe(1);
+            expect(context.queueName).toBe("taskforge-dead-letter");
+            expect(context.deadLetteredAt).toBeDefined();
+        } finally {
+            logSpy.mockRestore();
+
+            await testWorker.close();
+
+            await testQueue.obliterate({ force: true }).catch(() => { });
+            await testQueue.close();
+
+            await deadLetterQueue.remove(
+                `${jobId}-dead-letter-1`
+            ).catch(() => { });
+
+            if (jobId) {
+                await prisma.jobAttempt.deleteMany({ where: { jobId } });
+                await prisma.job.deleteMany({ where: { id: jobId } });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({ where: { id: userId } });
+            }
+        }
     });
 });
 afterAll(async () => {
