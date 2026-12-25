@@ -51,7 +51,8 @@ const heartbeatTimer = setInterval(() => {
 function createTaskWorker(
     taskProcessor: typeof processTask = processTask,
     queueName: string = "taskforge-jobs",
-    jobTimeoutMs: number = JOB_TIMEOUT
+    jobTimeoutMs: number = JOB_TIMEOUT,
+    concurrency: number = 5
 ) {
     return new Worker(
         queueName,
@@ -287,7 +288,7 @@ function createTaskWorker(
                 host: process.env.REDIS_HOST || "localhost",
                 port: Number(process.env.REDIS_PORT || 6379),
             },
-            concurrency: 5,
+            concurrency,
             limiter: {
                 max: 10,
                 duration: 1000,
