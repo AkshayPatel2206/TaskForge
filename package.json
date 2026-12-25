@@ -13,7 +13,8 @@
     "worker": "node dist/workers/worker.js",
     "recover:dlq": "tsx src/scripts/recover-dlq.ts",
     "recover:stuck": "tsx src/scripts/recover-stuck-jobs.ts",
-    "outbox:dev": "tsx src/workers/outbox-publisher.ts"
+    "outbox:dev": "tsx src/workers/outbox-publisher.ts",
+    "benchmark": "tsx src/scripts/benchmark.ts"
   },
   "keywords": [],
   "author": "",
