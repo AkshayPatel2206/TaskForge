@@ -4,6 +4,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import app from "../src/app.js";
 import prisma from "../src/lib/prisma.js";
+import { jobQueue } from "../src/lib/queue.js";
 
 describe("Job ownership authorization", () => {
     it("should allow the owner to access a job but deny another user", async () => {
@@ -409,7 +410,103 @@ describe("Job ownership authorization", () => {
 
             expect(invalidStatus.status).toBe(400);
             expect(invalidStatus.body.message).toBe("Invalid job status");
+
+            // Invalid priority
+            const invalidPriority = await request(app)
+                .get("/api/jobs?priority=URGENT")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(invalidPriority.status).toBe(400);
+            expect(invalidPriority.body.message).toBe("Invalid job priority");
+
+            // Invalid scheduled flag
+            const invalidScheduled = await request(app)
+                .get("/api/jobs?scheduled=maybe")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(invalidScheduled.status).toBe(400);
+            expect(invalidScheduled.body.message).toBe(
+                "Invalid scheduled filter. Must be 'true' or 'false'"
+            );
         } finally {
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+    it("should filter jobs by priority and scheduled status", async () => {
+        let userId: string | undefined;
+        const jobIds: string[] = [];
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `priority-scheduled-filter-${Date.now()}@example.com`,
+                    name: "Priority Scheduled Filter User",
+                },
+            });
+
+            userId = user.id;
+
+            const highImmediateJob = await prisma.job.create({
+                data: {
+                    userId: user.id,
+                    title: "High Immediate Job",
+                    priority: "HIGH",
+                    scheduledAt: null,
+                },
+            });
+
+            const lowScheduledJob = await prisma.job.create({
+                data: {
+                    userId: user.id,
+                    title: "Low Scheduled Job",
+                    priority: "LOW",
+                    scheduledAt: new Date(Date.now() + 60_000),
+                },
+            });
+
+            jobIds.push(highImmediateJob.id, lowScheduledJob.id);
+
+            const token = jwt.sign(
+                { sub: user.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const highPriorityResponse = await request(app)
+                .get("/api/jobs?priority=HIGH")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(highPriorityResponse.status).toBe(200);
+            expect(highPriorityResponse.body.data).toHaveLength(1);
+            expect(highPriorityResponse.body.data[0].id).toBe(highImmediateJob.id);
+
+            const scheduledTrueResponse = await request(app)
+                .get("/api/jobs?scheduled=true")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(scheduledTrueResponse.status).toBe(200);
+            expect(scheduledTrueResponse.body.data).toHaveLength(1);
+            expect(scheduledTrueResponse.body.data[0].id).toBe(lowScheduledJob.id);
+
+            const scheduledFalseResponse = await request(app)
+                .get("/api/jobs?scheduled=false")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(scheduledFalseResponse.status).toBe(200);
+            expect(scheduledFalseResponse.body.data).toHaveLength(1);
+            expect(scheduledFalseResponse.body.data[0].id).toBe(highImmediateJob.id);
+        } finally {
+            if (jobIds.length > 0) {
+                await prisma.job.deleteMany({
+                    where: { id: { in: jobIds } },
+                });
+            }
+
             if (userId) {
                 await prisma.user.deleteMany({
                     where: { id: userId },
@@ -463,6 +560,76 @@ describe("Job ownership authorization", () => {
             expect(cancelledJob?.status).toBe("CANCELLED");
         } finally {
             if (jobId) {
+                await prisma.job.deleteMany({
+                    where: { id: jobId },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+    it("should remove a delayed job from BullMQ when cancelled", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `cancel-delayed-${Date.now()}@example.com`,
+                    name: "Cancel Delayed Job User",
+                },
+            });
+
+            userId = user.id;
+
+            const job = await prisma.job.create({
+                data: {
+                    userId: user.id,
+                    title: "Delayed Job To Cancel",
+                    status: "PENDING",
+                    scheduledAt: new Date(Date.now() + 60_000),
+                },
+            });
+
+            jobId = job.id;
+
+            await jobQueue.add(
+                "process-job",
+                { jobId: job.id },
+                { jobId: job.id, delay: 60_000 }
+            );
+
+            const queuedBefore = await jobQueue.getJob(job.id);
+            expect(queuedBefore).toBeDefined();
+
+            const token = jwt.sign(
+                { sub: user.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const response = await request(app)
+                .post(`/api/jobs/${job.id}/cancel`)
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(response.status).toBe(200);
+
+            const cancelledJob = await prisma.job.findUnique({
+                where: { id: job.id },
+            });
+            expect(cancelledJob?.status).toBe("CANCELLED");
+
+            const queuedAfter = await jobQueue.getJob(job.id);
+            expect(queuedAfter).toBeUndefined();
+        } finally {
+            if (jobId) {
+                await jobQueue.remove(jobId).catch(() => { });
+
                 await prisma.job.deleteMany({
                     where: { id: jobId },
                 });
@@ -812,6 +979,284 @@ describe("Job ownership authorization", () => {
             if (userId) {
                 await prisma.user.deleteMany({
                     where: { id: userId },
+                });
+            }
+        }
+    });
+    it("should return accurate job, attempt and queue metrics", async () => {
+        let userId: string | undefined;
+        const jobIds: string[] = [];
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `metrics-${Date.now()}@example.com`,
+                    name: "Metrics Test User",
+                },
+            });
+
+            userId = user.id;
+
+            const statuses = [
+                "PENDING",
+                "RUNNING",
+                "COMPLETED",
+                "FAILED",
+            ] as const;
+
+            for (const status of statuses) {
+                const job = await prisma.job.create({
+                    data: {
+                        userId: user.id,
+                        title: `Metrics ${status} Job`,
+                        status,
+                    },
+                });
+
+                jobIds.push(job.id);
+            }
+
+            await prisma.jobAttempt.createMany({
+                data: [
+                    {
+                        jobId: jobIds[0],
+                        attemptNumber: 1,
+                        status: "RUNNING",
+                    },
+                    {
+                        jobId: jobIds[1],
+                        attemptNumber: 1,
+                        status: "SUCCEEDED",
+                    },
+                    {
+                        jobId: jobIds[2],
+                        attemptNumber: 1,
+                        status: "FAILED",
+                    },
+                    {
+                        jobId: jobIds[3],
+                        attemptNumber: 2,
+                        status: "FAILED",
+                    },
+                ],
+            });
+
+            const token = jwt.sign(
+                { sub: user.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            // Capture the actual global BullMQ queue counts.
+            const queueCounts = await jobQueue.getJobCounts(
+                "wait",
+                "active",
+                "completed",
+                "failed",
+                "delayed"
+            );
+
+            const response = await request(app)
+                .get("/api/jobs/metrics")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.success).toBe(true);
+
+            // Verify PostgreSQL job counts.
+            expect(response.body.data.jobs).toEqual({
+                totalJobs: 4,
+                pending: 1,
+                running: 1,
+                completed: 1,
+                failed: 1,
+                cancelled: 0,
+            });
+
+            // Verify JobAttempt counts.
+            expect(response.body.data.attempts).toEqual({
+                totalAttempts: 4,
+                successfulAttempts: 1,
+                failedAttempts: 2,
+                runningAttempts: 1,
+                retryAttempts: 1,
+            });
+
+            // Verify BullMQ queue counts.
+            expect(response.body.data.queue).toEqual({
+                waiting: queueCounts.wait,
+                active: queueCounts.active,
+                completed: queueCounts.completed,
+                failed: queueCounts.failed,
+                delayed: queueCounts.delayed,
+            });
+        } finally {
+            if (jobIds.length > 0) {
+                await prisma.job.deleteMany({
+                    where: { id: { in: jobIds } },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+    it("should return only the owner's failed jobs with ordered attempts", async () => {
+        let userAId: string | undefined;
+        let userBId: string | undefined;
+        const jobIds: string[] = [];
+
+        try {
+            const userA = await prisma.user.create({
+                data: {
+                    email: `failed-owner-${Date.now()}@example.com`,
+                    name: "Failed Job Owner",
+                },
+            });
+
+            userAId = userA.id;
+
+            const userB = await prisma.user.create({
+                data: {
+                    email: `failed-other-${Date.now()}@example.com`,
+                    name: "Other Failed Job User",
+                },
+            });
+
+            userBId = userB.id;
+
+            // Create two failed jobs for User A.
+            const failedJob1 = await prisma.job.create({
+                data: {
+                    userId: userA.id,
+                    title: "Owner Failed Job 1",
+                    status: "FAILED",
+                },
+            });
+
+            const failedJob2 = await prisma.job.create({
+                data: {
+                    userId: userA.id,
+                    title: "Owner Failed Job 2",
+                    status: "FAILED",
+                },
+            });
+
+            // Create a failed job for User B.
+            const otherFailedJob = await prisma.job.create({
+                data: {
+                    userId: userB.id,
+                    title: "Other User Failed Job",
+                    status: "FAILED",
+                },
+            });
+
+            jobIds.push(
+                failedJob1.id,
+                failedJob2.id,
+                otherFailedJob.id
+            );
+
+            // Create attempts in deliberately unordered insertion order.
+            await prisma.jobAttempt.createMany({
+                data: [
+                    {
+                        jobId: failedJob1.id,
+                        attemptNumber: 3,
+                        status: "FAILED",
+                        errorMessage: "Third attempt failed",
+                    },
+                    {
+                        jobId: failedJob1.id,
+                        attemptNumber: 1,
+                        status: "FAILED",
+                        errorMessage: "First attempt failed",
+                    },
+                    {
+                        jobId: failedJob1.id,
+                        attemptNumber: 2,
+                        status: "FAILED",
+                        errorMessage: "Second attempt failed",
+                    },
+                    {
+                        jobId: failedJob2.id,
+                        attemptNumber: 1,
+                        status: "FAILED",
+                    },
+                    {
+                        jobId: otherFailedJob.id,
+                        attemptNumber: 1,
+                        status: "FAILED",
+                    },
+                ],
+            });
+
+            const tokenA = jwt.sign(
+                { sub: userA.id },
+                process.env.JWT_SECRET!,
+                { expiresIn: "1h" }
+            );
+
+            const response = await request(app)
+                .get("/api/jobs/failed")
+                .set("Authorization", `Bearer ${tokenA}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.success).toBe(true);
+
+            const failedJobs = response.body.data;
+
+            // User A should receive exactly their two failed jobs.
+            expect(failedJobs).toHaveLength(2);
+
+            const returnedJobIds = failedJobs.map(
+                (job: { id: string }) => job.id
+            );
+
+            expect(returnedJobIds).toContain(failedJob1.id);
+            expect(returnedJobIds).toContain(failedJob2.id);
+            expect(returnedJobIds).not.toContain(otherFailedJob.id);
+
+            // Verify attempts are ordered by attemptNumber ascending.
+            const returnedFailedJob = failedJobs.find(
+                (job: { id: string }) => job.id === failedJob1.id
+            );
+
+            expect(
+                returnedFailedJob.attempts.map(
+                    (attempt: { attemptNumber: number }) =>
+                        attempt.attemptNumber
+                )
+            ).toEqual([1, 2, 3]);
+
+            expect(
+                returnedFailedJob.attempts.map(
+                    (attempt: { errorMessage: string | null }) =>
+                        attempt.errorMessage
+                )
+            ).toEqual([
+                "First attempt failed",
+                "Second attempt failed",
+                "Third attempt failed",
+            ]);
+        } finally {
+            if (jobIds.length > 0) {
+                await prisma.job.deleteMany({
+                    where: { id: { in: jobIds } },
+                });
+            }
+
+            const userIds = [userAId, userBId].filter(
+                (id): id is string => id !== undefined
+            );
+
+            if (userIds.length > 0) {
+                await prisma.user.deleteMany({
+                    where: { id: { in: userIds } },
                 });
             }
         }

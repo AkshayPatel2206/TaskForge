@@ -344,11 +344,26 @@ export async function publishPendingEvents() {
 
             const job = await prisma.job.findUnique({
                 where: { id: jobId },
-                select: { priority: true, scheduledAt: true, },
+                select: { priority: true, scheduledAt: true, status: true },
             });
 
-            if (!job) {
-                throw new Error(`Job not found: ${jobId}`);
+            if (!job || job.status === "CANCELLED") {
+                logger.warn(
+                    { ...logContext, reason: !job ? "job_not_found" : "job_cancelled" },
+                    !job
+                        ? "Skipping outbox event because job was deleted"
+                        : "Skipping outbox event because job was cancelled"
+                );
+
+                await prisma.outboxEvent.update({
+                    where: { id: event.id },
+                    data: {
+                        status: "SKIPPED",
+                        claimedAt: null,
+                        lastError: null,
+                    },
+                });
+                continue;
             }
 
             const priorityMap = {
@@ -453,6 +468,7 @@ async function startOutboxPublisher() {
     while (isRunning) {
         try {
             await recoverStaleEvents();
+            await recoverStuckJobs();
             await publishPendingEvents();
         } catch (error) {
             logger.error(

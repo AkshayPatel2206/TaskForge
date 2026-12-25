@@ -773,6 +773,409 @@ describe("Outbox Publisher - Publishing", () => {
         }
     });
 
+    it.each([
+        { name: "immediate", delaySeconds: 0 },
+        { name: "10 seconds", delaySeconds: 10 },
+        { name: "1 hour", delaySeconds: 3600 },
+    ])(
+        "should publish jobs scheduled for $name",
+        async ({ delaySeconds }) => {
+            let userId: string | undefined;
+            let jobId: string | undefined;
+            let eventId: string | undefined;
+
+            try {
+                const user = await prisma.user.create({
+                    data: {
+                        email: `schedule-${delaySeconds}-${Date.now()}@example.com`,
+                        name: "Scheduled Job Test User",
+                    },
+                });
+
+                userId = user.id;
+
+                const scheduledAt = delaySeconds > 0
+                    ? new Date(Date.now() + delaySeconds * 1000)
+                    : null;
+
+                const job = await prisma.job.create({
+                    data: {
+                        title: `Scheduled Job ${delaySeconds}`,
+                        userId: user.id,
+                        scheduledAt,
+                    },
+                });
+
+                jobId = job.id;
+
+                const event = await prisma.outboxEvent.create({
+                    data: {
+                        eventType: "JOB_CREATED",
+                        payload: {
+                            jobId: job.id,
+                            correlationId: `schedule-${delaySeconds}`,
+                        },
+                    },
+                });
+
+                eventId = event.id;
+
+                await publishPendingEvents();
+
+                const queueJob = await jobQueue.getJob(job.id);
+
+                expect(queueJob).toBeDefined();
+
+                if (delaySeconds === 0) {
+                    expect(queueJob?.opts.delay).toBe(0);
+                } else {
+                    expect(queueJob?.opts.delay).toBeGreaterThan(
+                        delaySeconds * 1000 - 5000
+                    );
+
+                    expect(queueJob?.opts.delay).toBeLessThanOrEqual(
+                        delaySeconds * 1000
+                    );
+                }
+
+                const updatedEvent = await prisma.outboxEvent.findUnique({
+                    where: { id: event.id },
+                });
+
+                expect(updatedEvent?.status).toBe("PUBLISHED");
+
+            } finally {
+                if (jobId) {
+                    await jobQueue.remove(jobId).catch(() => { });
+
+                    await prisma.jobAttempt.deleteMany({
+                        where: { jobId },
+                    });
+
+                    await prisma.job.deleteMany({
+                        where: { id: jobId },
+                    });
+                }
+
+                if (eventId) {
+                    await prisma.outboxEvent.deleteMany({
+                        where: { id: eventId },
+                    });
+                }
+
+                if (userId) {
+                    await prisma.user.deleteMany({
+                        where: { id: userId },
+                    });
+                }
+            }
+        }
+    );
+    it("should allow the third crash recovery and increment recoveryCount to 3", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `third-recovery-${Date.now()}@example.com`,
+                    name: "Third Recovery Test",
+                },
+            });
+
+            userId = user.id;
+
+            const job = await prisma.job.create({
+                data: {
+                    title: "Third Recovery Test",
+                    userId: user.id,
+                    status: "RUNNING",
+                    recoveryCount: 2,
+                    updatedAt: new Date(Date.now() - 120_000),
+                },
+            });
+
+            jobId = job.id;
+
+            await prisma.jobAttempt.create({
+                data: {
+                    jobId: job.id,
+                    attemptNumber: 3,
+                    status: "RUNNING",
+                    startedAt: new Date(Date.now() - 120_000),
+                },
+            });
+
+            const recoveredCount = await recoverStuckJobs();
+
+            expect(recoveredCount).toBe(1);
+
+            const updatedJob = await prisma.job.findUnique({
+                where: { id: job.id },
+            });
+
+            expect(updatedJob?.status).toBe("PENDING");
+            expect(updatedJob?.recoveryCount).toBe(3);
+
+            const retryEvent = await prisma.outboxEvent.findFirst({
+                where: {
+                    eventType: "JOB_RETRIED",
+                    payload: {
+                        path: ["jobId"],
+                        equals: job.id,
+                    },
+                },
+            });
+
+            expect(retryEvent).not.toBeNull();
+        } finally {
+            if (jobId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: {
+                        eventType: "JOB_RETRIED",
+                        payload: {
+                            path: ["jobId"],
+                            equals: jobId,
+                        },
+                    },
+                });
+
+                await prisma.jobAttempt.deleteMany({
+                    where: { jobId },
+                });
+
+                await prisma.job.deleteMany({
+                    where: { id: jobId },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+    it("should record deadLetterError when DLQ delivery fails", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+
+        const addSpy = vi
+            .spyOn(deadLetterQueue, "add")
+            .mockRejectedValue(new Error("DLQ Redis unavailable"));
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `dlq-failure-${Date.now()}@example.com`,
+                    name: "DLQ Failure Test",
+                },
+            });
+
+            userId = user.id;
+
+            const job = await prisma.job.create({
+                data: {
+                    title: "DLQ Failure Test",
+                    userId: user.id,
+                    status: "RUNNING",
+                    recoveryCount: 3,
+                    updatedAt: new Date(Date.now() - 120_000),
+                },
+            });
+
+            jobId = job.id;
+
+            await prisma.jobAttempt.create({
+                data: {
+                    jobId: job.id,
+                    attemptNumber: 3,
+                    status: "RUNNING",
+                    startedAt: new Date(Date.now() - 120_000),
+                },
+            });
+
+            await recoverStuckJobs();
+
+            const updatedJob = await prisma.job.findUnique({
+                where: { id: job.id },
+            });
+
+            expect(updatedJob?.status).toBe("FAILED");
+            expect(updatedJob?.deadLetteredAt).toBeNull();
+            expect(updatedJob?.deadLetterError).toBe("DLQ Redis unavailable");
+
+            expect(addSpy).toHaveBeenCalled();
+        } finally {
+            addSpy.mockRestore();
+
+            if (jobId) {
+                await prisma.jobAttempt.deleteMany({
+                    where: { jobId },
+                });
+
+                await prisma.job.deleteMany({
+                    where: { id: jobId },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
+    it("should not recover a recently PROCESSING outbox event", async () => {
+        let eventId: string | undefined;
+
+        try {
+            const event = await prisma.outboxEvent.create({
+                data: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        jobId: "recent-processing-test",
+                    },
+                    status: "PROCESSING",
+                    claimedAt: new Date(),
+                    retryCount: 0,
+                },
+            });
+
+            eventId = event.id;
+
+            await recoverStaleEvents();
+
+            const updatedEvent = await prisma.outboxEvent.findUnique({
+                where: { id: event.id },
+            });
+
+            expect(updatedEvent?.status).toBe("PROCESSING");
+            expect(updatedEvent?.retryCount).toBe(0);
+            expect(updatedEvent?.claimedAt).not.toBeNull();
+        } finally {
+            if (eventId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: { id: eventId },
+                });
+            }
+        }
+    });
+
+    it("should skip publishing when the job was deleted", async () => {
+        let eventId: string | undefined;
+        const missingJobId = `deleted-job-${Date.now()}`;
+
+        try {
+            const event = await prisma.outboxEvent.create({
+                data: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        jobId: missingJobId,
+                        correlationId: "deleted-job-test",
+                    },
+                },
+            });
+
+            eventId = event.id;
+
+            await publishPendingEvents();
+
+            const updatedEvent = await prisma.outboxEvent.findUnique({
+                where: { id: event.id },
+            });
+
+            expect(updatedEvent?.status).toBe("SKIPPED");
+            expect(updatedEvent?.retryCount).toBe(0);
+            expect(updatedEvent?.claimedAt).toBeNull();
+
+            const queueJob = await jobQueue.getJob(missingJobId);
+            expect(queueJob).toBeUndefined();
+        } finally {
+            await jobQueue.remove(missingJobId).catch(() => { });
+
+            if (eventId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: { id: eventId },
+                });
+            }
+        }
+    });
+
+    it("should skip publishing when the job is already CANCELLED", async () => {
+        let userId: string | undefined;
+        let jobId: string | undefined;
+        let eventId: string | undefined;
+
+        try {
+            const user = await prisma.user.create({
+                data: {
+                    email: `cancelled-outbox-${Date.now()}@example.com`,
+                    name: "Cancelled Outbox Test User",
+                },
+            });
+
+            userId = user.id;
+
+            const job = await prisma.job.create({
+                data: {
+                    title: "Cancelled Before Publish Job",
+                    userId: user.id,
+                    status: "CANCELLED",
+                },
+            });
+
+            jobId = job.id;
+
+            const event = await prisma.outboxEvent.create({
+                data: {
+                    eventType: "JOB_CREATED",
+                    payload: {
+                        jobId: job.id,
+                        correlationId: "cancelled-outbox-test",
+                    },
+                },
+            });
+
+            eventId = event.id;
+
+            await publishPendingEvents();
+
+            const updatedEvent = await prisma.outboxEvent.findUnique({
+                where: { id: event.id },
+            });
+
+            expect(updatedEvent?.status).toBe("SKIPPED");
+            expect(updatedEvent?.retryCount).toBe(0);
+            expect(updatedEvent?.claimedAt).toBeNull();
+
+            const queueJob = await jobQueue.getJob(job.id);
+            expect(queueJob).toBeUndefined();
+        } finally {
+            if (jobId) {
+                await jobQueue.remove(jobId).catch(() => { });
+
+                await prisma.job.deleteMany({
+                    where: { id: jobId },
+                });
+            }
+
+            if (eventId) {
+                await prisma.outboxEvent.deleteMany({
+                    where: { id: eventId },
+                });
+            }
+
+            if (userId) {
+                await prisma.user.deleteMany({
+                    where: { id: userId },
+                });
+            }
+        }
+    });
+
 
 
 

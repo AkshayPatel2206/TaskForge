@@ -50,7 +50,8 @@ const heartbeatTimer = setInterval(() => {
 
 function createTaskWorker(
     taskProcessor: typeof processTask = processTask,
-    queueName: string = "taskforge-jobs"
+    queueName: string = "taskforge-jobs",
+    jobTimeoutMs: number = JOB_TIMEOUT
 ) {
     return new Worker(
         queueName,
@@ -133,14 +134,14 @@ function createTaskWorker(
 
                 const timeout = setTimeout(() => {
                     logger.warn(
-                        { ...logContext, timeout: JOB_TIMEOUT },
+                        { ...logContext, timeout: jobTimeoutMs },
                         "Job execution timed out. Aborting task."
                     );
 
                     controller.abort(
-                        new Error(`Job timed out after ${JOB_TIMEOUT}ms`)
+                        new Error(`Job timed out after ${jobTimeoutMs}ms`)
                     );
-                }, JOB_TIMEOUT);
+                }, jobTimeoutMs);
 
                 let result: Awaited<ReturnType<typeof taskProcessor>>;
 

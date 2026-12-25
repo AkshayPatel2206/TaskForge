@@ -1,6 +1,6 @@
 import { jobQueue } from "../lib/queue.js";
 import { Router } from "express";
-import { JobStatus, Prisma } from "@prisma/client";
+import { JobPriority, JobStatus, Prisma } from "@prisma/client";
 import prisma from "../lib/prisma.js";
 import { isAuthenticated } from "../middleware/auth.middleware.js";
 import { createJobSchema } from "../schemas/job.schema.js";
@@ -102,6 +102,8 @@ router.get("/", async (req, res, next) => {
     const page = Number(req.query.page ?? 1);
     const limit = Number(req.query.limit ?? 10);
     const status = req.query.status;
+    const priority = req.query.priority;
+    const scheduled = req.query.scheduled;
 
     if (
       !Number.isInteger(page) ||
@@ -136,10 +138,38 @@ router.get("/", async (req, res, next) => {
       return;
     }
 
-    const where = {
-      userId: req.user!.id,
-      ...(typeof status === "string" ? { status: status as JobStatus } : {})
+    const validPriorities = ["HIGH", "NORMAL", "LOW"];
+
+    if (
+      priority !== undefined &&
+      (typeof priority !== "string" || !validPriorities.includes(priority))
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid job priority",
+      });
+      return;
     }
+
+    if (
+      scheduled !== undefined &&
+      scheduled !== "true" &&
+      scheduled !== "false"
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid scheduled filter. Must be 'true' or 'false'",
+      });
+      return;
+    }
+
+    const where: Prisma.JobWhereInput = {
+      userId: req.user!.id,
+      ...(typeof status === "string" ? { status: status as JobStatus } : {}),
+      ...(typeof priority === "string" ? { priority: priority as JobPriority } : {}),
+      ...(scheduled === "true" ? { scheduledAt: { not: null } } : {}),
+      ...(scheduled === "false" ? { scheduledAt: null } : {}),
+    };
 
     const [jobs, totalJobs] = await prisma.$transaction([
       prisma.job.findMany({
@@ -235,7 +265,19 @@ router.post("/", async (req, res, next) => {
   }
 
   const { title, payload, priority, delaySeconds } = validation.data;
-  const idempotencyKey = req.header("Idempotency-Key");
+  const rawIdempotencyKey = req.header("Idempotency-Key");
+  const idempotencyKey = rawIdempotencyKey?.trim();
+
+  if (
+    rawIdempotencyKey !== undefined &&
+    (!idempotencyKey || idempotencyKey.length > 255)
+  ) {
+    res.status(400).json({
+      success: false,
+      message: "Idempotency-Key must be between 1 and 255 characters",
+    });
+    return;
+  }
 
   const requestHash = createHash("sha256")
     .update(JSON.stringify({

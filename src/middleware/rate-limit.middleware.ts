@@ -6,6 +6,7 @@ export const apiLimiter = rateLimit({
     limit: 100,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: () => process.env.NODE_ENV === "test",
     message: {
         success: false,
         message: "Too many requests. Please try again later.",
@@ -18,6 +19,7 @@ export const authLimiter = rateLimit({
     limit: 10,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: () => process.env.NODE_ENV === "test",
     message: {
         success: false,
         message: "Too many authentication attempts. Please try again later.",

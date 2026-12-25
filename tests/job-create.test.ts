@@ -775,6 +775,53 @@ describe("Job API - Creation", () => {
         }
     });
 
+    it("should reject blank or oversized Idempotency-Key headers", async () => {
+        const user = await prisma.user.create({
+            data: {
+                email: `invalid-idempotency-${Date.now()}@example.com`,
+                name: "Invalid Idempotency Key User",
+            },
+        });
+
+        const token = jwt.sign(
+            { sub: user.id },
+            process.env.JWT_SECRET!,
+            { expiresIn: "1h" }
+        );
+
+        try {
+            const blankKeyResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "   ")
+                .send({ title: "Blank Key Job" });
+
+            expect(blankKeyResponse.status).toBe(400);
+
+            const longKeyResponse = await request(app)
+                .post("/api/jobs")
+                .set("Authorization", `Bearer ${token}`)
+                .set("Idempotency-Key", "a".repeat(256))
+                .send({ title: "Oversized Key Job" });
+
+            expect(longKeyResponse.status).toBe(400);
+
+            const jobs = await prisma.job.findMany({
+                where: { userId: user.id },
+            });
+
+            expect(jobs).toHaveLength(0);
+        } finally {
+            await prisma.job.deleteMany({
+                where: { userId: user.id },
+            });
+
+            await prisma.user.deleteMany({
+                where: { id: user.id },
+            });
+        }
+    });
+
 
 
 
