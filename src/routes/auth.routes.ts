@@ -4,6 +4,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import prisma from "../lib/prisma.js";
 import { loginSchema, registerSchema } from "../schemas/auth.schema.js";
+import { isAuthenticated } from "../middleware/auth.middleware.js";
 
 const router = Router();
 
@@ -99,6 +100,13 @@ router.post("/login", async (req, res, next) => {
     } catch (error) {
         return next(error);
     }
+});
+
+router.get("/me", isAuthenticated, (req, res) => {
+    res.status(200).json({
+        success: true,
+        user: req.user,
+    });
 });
 
 export default router;

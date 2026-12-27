@@ -218,6 +218,42 @@ describe("Auth API - Registration", () => {
         });
     });
 
+    describe("Auth API - Current User & CORS", () => {
+        it("should return the authenticated user from GET /api/auth/me", async () => {
+            const { email, userId, token } = await createAuthenticatedUser();
+
+            const response = await request(app)
+                .get("/api/auth/me")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.success).toBe(true);
+            expect(response.body.user).toEqual({
+                id: userId,
+                email,
+                name: "Auth Test User",
+            });
+        });
+
+        it("should reject unauthenticated requests to GET /api/auth/me", async () => {
+            const response = await request(app).get("/api/auth/me");
+
+            expect(response.status).toBe(401);
+            expect(response.body.success).toBe(false);
+        });
+
+        it("should include CORS headers for the allowed frontend origin", async () => {
+            const response = await request(app)
+                .get("/health")
+                .set("Origin", "http://localhost:5173");
+
+            expect(response.status).toBe(200);
+            expect(response.headers["access-control-allow-origin"]).toBe(
+                "http://localhost:5173"
+            );
+        });
+    });
+
 
 
 });
